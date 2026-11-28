@@ -12,7 +12,7 @@ import secrets
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, Dict, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, Mapping, Optional, Tuple
 from urllib.parse import urlencode, urlsplit
 
 from lumoauth._http import HttpClient
@@ -91,6 +91,37 @@ class LumoAuthFastAPI:
 
     ``end_session_on_logout`` (default ``True``): the logout route also ends
     the user's LumoAuth session. ``False`` clears only the local session.
+
+    ``use_par`` (default ``False``): the login route first sends the
+    authorization parameters to LumoAuth's pushed authorization request
+    endpoint (RFC 9126), with the client's credentials, and redirects the
+    browser with only ``client_id`` and ``request_uri``. Turn it on for an
+    application with "Require PAR" or a FAPI 2.0 profile.
+
+    ``response_mode`` (default ``None``): ``"query.jwt"`` or ``"jwt"`` asks
+    for a signed authorization response (JARM). The callback then accepts
+    only the ``response`` parameter, verifies it (signature, ``iss``,
+    ``aud`` = the client ID, ``exp``, ``state``) and uses the code inside it;
+    a plain ``code`` is refused. Needs ``cryptography``
+    (``pip install "lumoauth[fastapi,verify]"``). The callback route takes GET
+    requests only, so ``form_post.jwt`` and ``fragment.jwt`` are refused.
+
+    FAPI 2.0 (all off by default; needs ``cryptography``):
+
+    - ``client_assertion``: a :class:`~lumoauth.ClientAssertionSigner` (or a
+      function that returns a new assertion): ``private_key_jwt`` on PAR, the
+      code exchange, the refresh and the revocation, a new assertion for each
+      request. ``client_attestation``: a :class:`~lumoauth.ClientAttestation`
+      instead. Neither goes with ``client_secret``; a single signed assertion
+      or a ready header pair is refused (each works once).
+    - ``request_object_key``: signs the sign-in parameters as a request object
+      (JAR), sent by the pushed request; needs ``use_par=True``.
+    - ``dpop``: ``True``, a :class:`~lumoauth.dpop.DpopKey` or a
+      :class:`~lumoauth.dpop.DpopProofSigner`. PAR, the code exchange, the
+      refresh and userinfo carry DPoP proofs; the tokens are DPoP-bound, and
+      :meth:`api_client` signs a proof for each of your API calls. With
+      several worker processes, load the same key in each one
+      (``DpopKey.from_pem``): a token is bound to one key.
     """
 
     base_url: Optional[str] = None
@@ -104,18 +135,35 @@ class LumoAuthFastAPI:
     request_timeout_seconds: float = 10.0
     custom_domain: Optional[str] = None
     end_session_on_logout: bool = True
+    use_par: bool = False
+    response_mode: Optional[str] = None
+    client_assertion: Any = None
+    client_attestation: Any = None
+    request_object_key: Any = None
+    dpop: Any = None
     _auth: Optional[AuthResource] = field(default=None, repr=False, compare=False)
     _refresh_lock: Any = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
     _refresh_locks: Dict[str, Any] = field(default_factory=dict, init=False, repr=False, compare=False)
     _refreshed: Dict[str, Tuple[float, Dict[str, Any]]] = field(
         default_factory=dict, init=False, repr=False, compare=False
     )
+    _dpop_signer: Any = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         # A malformed custom domain is an error now, not at the first sign-in.
         self.custom_domain = normalize_custom_domain(self.custom_domain)
         if not self.client_id:
             raise LumoAuthConfigError("client_id is required")
+        if self.response_mode is not None and self.response_mode not in _CALLBACK_RESPONSE_MODES:
+            raise LumoAuthConfigError(
+                "response_mode must be 'query.jwt' or 'jwt' (a signed response), or 'query': "
+                "the callback route takes GET requests only"
+            )
+        if self.response_mode in _JWT_RESPONSE_MODES:
+            from lumoauth._jose import require_cryptography
+
+            require_cryptography("A signed authorization response (response_mode)", extra="verify")
+        self._check_key_options()
         if self.custom_domain is not None:
             # A custom domain that is set wins over the base URL.
             self.base_url = self.custom_domain
@@ -123,6 +171,51 @@ class LumoAuthFastAPI:
             raise LumoAuthConfigError(
                 "base_url and organization are required, unless custom_domain is set"
             )
+
+    def _check_key_options(self) -> None:
+        """Refuse the FAPI options that cannot work, at setup and not at the first sign-in."""
+        if self.client_secret and (self.client_assertion is not None or self.client_attestation is not None):
+            raise LumoAuthConfigError(
+                "pass client_secret or a key (client_assertion / client_attestation), not both: "
+                "an application authenticates with one method"
+            )
+        if self.client_assertion is not None and self.client_attestation is not None:
+            raise LumoAuthConfigError("pass client_assertion or client_attestation, not both")
+        if self.client_assertion is not None and (
+            isinstance(self.client_assertion, (str, bytes)) or not callable(getattr(self.client_assertion, "create", self.client_assertion))
+        ):
+            raise LumoAuthConfigError(
+                "client_assertion must be a ClientAssertionSigner or a function that signs a new "
+                "assertion: the router makes many requests, and each assertion works once"
+            )
+        if self.client_attestation is not None:
+            if isinstance(self.client_attestation, (str, bytes, Mapping)) or not callable(
+                getattr(self.client_attestation, "headers", None)
+            ):
+                raise LumoAuthConfigError(
+                    "client_attestation must be a ClientAttestation, which signs a new proof for each "
+                    "request: a ready header pair works once"
+                )
+            if getattr(self.client_attestation, "client_id", self.client_id) != self.client_id:
+                raise LumoAuthConfigError("the attestation is for another client than client_id")
+        if self.request_object_key is not None:
+            if not self.use_par:
+                raise LumoAuthConfigError(
+                    "request_object_key needs use_par=True: the signed request object is sent by "
+                    "the pushed authorization request"
+                )
+            from lumoauth._jose import require_cryptography
+
+            require_cryptography("A signed request object (request_object_key)", extra="verify")
+        self._dpop_signer = _coerce_dpop_signer(self.dpop)
+
+    def _client_credentials(self) -> Dict[str, Any]:
+        """The client authentication arguments of the router's own token requests."""
+        if self.client_assertion is not None:
+            return {"client_id": self.client_id, "client_assertion": self.client_assertion}
+        if self.client_attestation is not None:
+            return {"client_id": self.client_id, "client_attestation": self.client_attestation}
+        return {"client_id": self.client_id, "client_secret": self.client_secret}
 
     # ---- Resource wiring ------------------------------------------------
 
@@ -192,9 +285,9 @@ class LumoAuthFastAPI:
             return self.auth_resource().exchange_code(
                 code,
                 redirect_uri,
-                client_id=self.client_id,
-                client_secret=self.client_secret,
                 code_verifier=code_verifier,
+                dpop=self._dpop_signer,
+                **self._client_credentials(),
             )
         except LumoAuthApiError as exc:
             err = exc.body if isinstance(exc.body, dict) else {}
@@ -209,8 +302,9 @@ class LumoAuthFastAPI:
                 },
             ) from exc
 
-    def fetch_userinfo(self, access_token: str) -> dict[str, Any]:
-        return self.auth_resource().userinfo(access_token)
+    def fetch_userinfo(self, access_token: str, token_type: Optional[str] = None) -> dict[str, Any]:
+        bound = self._dpop_signer is not None and str(token_type or "").lower() == "dpop"
+        return self.auth_resource().userinfo(access_token, dpop=self._dpop_signer if bound else None)
 
     # ---- Session tokens -------------------------------------------------
 
@@ -220,10 +314,11 @@ class LumoAuthFastAPI:
         The access token (for :meth:`access_token`), its expiry and the
         refresh token (to refresh it and to revoke it at sign-out), the
         granted scopes (for :func:`require_auth`) and the ID token (the hint
-        that the end-session endpoint needs). No ``token_type``: the router
-        asks for bearer tokens only. Values that the server did not send are
-        left out; on a refresh the previous refresh and ID token are kept
-        when no new one comes.
+        that the end-session endpoint needs). ``token_type`` only for a
+        DPoP-bound token (``"DPoP"``); a bearer token needs none. Values that
+        the server did not send are left out; on a refresh the previous
+        refresh and ID token are kept when no new one comes, so the sign-out
+        still has its ``id_token_hint``.
         """
         previous = previous or {}
         kept: Dict[str, Any] = {"access_token": tokens["access_token"]}
@@ -238,6 +333,8 @@ class LumoAuthFastAPI:
         id_token = tokens.get("id_token") or previous.get("id_token")
         if id_token and self.end_session_on_logout:
             kept["id_token"] = id_token
+        if str(tokens.get("token_type") or "").lower() == "dpop":
+            kept["token_type"] = "DPoP"
         return kept
 
     def access_token(self, request: Request) -> str:
@@ -291,6 +388,25 @@ class LumoAuthFastAPI:
         _write_state(request, state)
         return str(fresh["access_token"])
 
+    def api_client(self, request: Request) -> "SessionApiClient":
+        """FastAPI dependency: calls your APIs with the signed-in user's token.
+
+        The token comes from :meth:`access_token` (refreshed when it expires
+        in less than 60 seconds; the same 401 / 503 answers). A DPoP-bound
+        token goes out as ``Authorization: DPoP`` with a new proof for every
+        request, and a ``use_dpop_nonce`` answer is retried once with a new
+        proof that carries the nonce. A bearer token goes out as ``Bearer``.
+
+        Use it as ``api: SessionApiClient = Depends(lumo.api_client)``, then
+        ``api.request("GET", "https://api.example.com/orders")``.
+        """
+        token = self.access_token(request)
+        token_type = (_read_state(request).get("tokens") or {}).get("token_type")
+        bound = self._dpop_signer is not None and str(token_type or "").lower() == "dpop"
+        return SessionApiClient(
+            token, dpop=self._dpop_signer if bound else None, timeout=self.request_timeout_seconds
+        )
+
     def _refresh(self, refresh_token: str) -> Dict[str, Any]:
         """Refresh once per refresh token in this process.
 
@@ -311,13 +427,44 @@ class LumoAuthFastAPI:
                 return hit[1]
             try:
                 fresh = self.auth_resource().refresh_token(
-                    refresh_token, client_id=self.client_id, client_secret=self.client_secret
+                    refresh_token, dpop=self._dpop_signer, **self._client_credentials()
                 )
                 self._refreshed[key] = (time.monotonic(), fresh)
                 return fresh
             finally:
                 with self._refresh_lock:
                     self._refresh_locks.pop(key, None)
+
+    def _verify_signed_response(
+        self, response: Optional[str], expected_state: Optional[str]
+    ) -> Tuple[Any, Optional[JSONResponse]]:
+        """Verify a JARM ``response`` of the callback; return it, or the answer to send."""
+        from lumoauth.errors import LumoAuthTokenError
+
+        if not response:
+            return None, JSONResponse(
+                {
+                    "error": "invalid_request",
+                    "error_description": "The sign-in asked for a signed authorization response (response parameter)",
+                },
+                status_code=400,
+            )
+        try:
+            verified = self.auth_resource().verify_authorization_response(
+                response, client_id=self.client_id, expected_state=expected_state
+            )
+        except LumoAuthTokenError as exc:
+            if exc.code == "TOKEN_KEYS_UNAVAILABLE":
+                logger.warning("lumoauth.fastapi: cannot read LumoAuth's signing keys: %s", exc.message)
+                return None, JSONResponse(
+                    {"error": "temporarily_unavailable", "error_description": "LumoAuth could not be reached"},
+                    status_code=503,
+                )
+            logger.warning("lumoauth.fastapi: signed authorization response refused (%s)", exc.code)
+            return None, JSONResponse(
+                {"error": "invalid_response", "error_description": exc.message}, status_code=400
+            )
+        return verified, None
 
     def _revoke(self, tokens: Dict[str, Any]) -> None:
         """Revoke the refresh token (or the access token). Best effort."""
@@ -328,8 +475,7 @@ class LumoAuthFastAPI:
             self.auth_resource().revoke(
                 token,
                 token_type_hint="refresh_token" if tokens.get("refresh_token") else "access_token",
-                client_id=self.client_id,
-                client_secret=self.client_secret,
+                **self._client_credentials(),
             )
         except Exception as exc:  # noqa: BLE001 - a failure must not block sign-out
             logger.info("lumoauth.fastapi: token revocation at sign-out failed: %s", exc)
@@ -386,17 +532,7 @@ class LumoAuthFastAPI:
             redirect_uri = _absolute_url(request, cfg.callback_path)
             safe_return_to = _sanitize_return_to(return_to, cfg.post_login_redirect)
 
-            # Stash flow state in session.
-            state = _read_state(request)
-            state["flow"] = {
-                "code_verifier": verifier,
-                "state": oauth_state,
-                "redirect_uri": redirect_uri,
-                "return_to": safe_return_to,
-            }
-            _write_state(request, state)
-
-            params = urlencode({
+            params = {
                 "response_type": "code",
                 "client_id": cfg.client_id,
                 "redirect_uri": redirect_uri,
@@ -405,8 +541,61 @@ class LumoAuthFastAPI:
                 "code_challenge": challenge,
                 "code_challenge_method": "S256",
                 **extra,
-            })
-            return RedirectResponse(f"{cfg.authorize_url()}?{params}", status_code=302)
+            }
+            if cfg.response_mode:
+                params["response_mode"] = cfg.response_mode
+            if cfg.use_par:
+                # RFC 9126: push the parameters first; the browser carries
+                # only client_id and request_uri.
+                try:
+                    pushed_params: Dict[str, Any] = params
+                    if cfg.request_object_key is not None:
+                        # JAR: only the signed request object is pushed.
+                        pushed_params = {
+                            "request": cfg.auth_resource().create_request_object(
+                                params, key=cfg.request_object_key, client_id=cfg.client_id
+                            )
+                        }
+                    pushed = cfg.auth_resource().push_authorization_request(
+                        pushed_params, dpop=cfg._dpop_signer, **cfg._client_credentials()
+                    )
+                except LumoAuthApiError as exc:
+                    err = exc.body if isinstance(exc.body, dict) else {}
+                    logger.warning("lumoauth.fastapi: pushed authorization request refused (HTTP %s)", exc.status_code)
+                    return JSONResponse(
+                        {
+                            "error": err.get("error", "par_failed"),
+                            "error_description": err.get(
+                                "error_description", f"HTTP {exc.status_code} from the pushed authorization request endpoint"
+                            ),
+                        },
+                        status_code=502,
+                    )
+                except LumoAuthError as exc:
+                    logger.warning("lumoauth.fastapi: pushed authorization request failed: %s", exc)
+                    return JSONResponse(
+                        {"error": "temporarily_unavailable", "error_description": "LumoAuth could not be reached"},
+                        status_code=503,
+                    )
+                location = cfg.auth_resource().authorization_url(
+                    client_id=cfg.client_id, request_uri=pushed.request_uri
+                )
+            else:
+                location = f"{cfg.authorize_url()}?{urlencode(params)}"
+
+            # Stash flow state in session.
+            state = _read_state(request)
+            state["flow"] = {
+                "code_verifier": verifier,
+                "state": oauth_state,
+                "redirect_uri": redirect_uri,
+                "return_to": safe_return_to,
+            }
+            if cfg.response_mode in _JWT_RESPONSE_MODES:
+                # The callback must then get a signed response, never a plain code.
+                state["flow"]["response_mode"] = cfg.response_mode
+            _write_state(request, state)
+            return RedirectResponse(location, status_code=302)
 
         @router.get("/callback")
         def callback(
@@ -415,7 +604,17 @@ class LumoAuthFastAPI:
             state: Optional[str] = None,
             error: Optional[str] = None,
             error_description: Optional[str] = None,
+            response: Optional[str] = None,
         ):
+            pending = _read_state(request).get("flow") or {}
+            if pending.get("response_mode") in _JWT_RESPONSE_MODES:
+                # JARM: the parameters come from the verified response only.
+                verified, refusal = cfg._verify_signed_response(response, pending.get("state"))
+                if refusal is not None:
+                    return refusal
+                code, state, error, error_description = (
+                    verified.code, verified.state, verified.error, verified.error_description,
+                )
             if error:
                 return JSONResponse(
                     {"error": error, "error_description": error_description or ""},
@@ -453,7 +652,7 @@ class LumoAuthFastAPI:
                     status_code=502,
                 )
 
-            userinfo = cfg.fetch_userinfo(tokens["access_token"])
+            userinfo = cfg.fetch_userinfo(tokens["access_token"], tokens.get("token_type"))
             sess_state["tokens"] = cfg._session_tokens(tokens)
             sess_state["user"] = userinfo
             sess_state.pop("flow", None)
@@ -483,6 +682,54 @@ class LumoAuthFastAPI:
             )
 
         return router
+
+
+class SessionApiClient:
+    """Calls an API with the signed-in user's access token (from :meth:`LumoAuthFastAPI.api_client`).
+
+    With a DPoP-bound token every request carries ``Authorization: DPoP`` and
+    a new DPoP proof (``htm``, ``htu``, ``ath``, the latest nonce of that
+    origin); a ``401`` with ``use_dpop_nonce`` is retried once with a new
+    proof. The access token is not in the ``repr``.
+    """
+
+    def __init__(self, access_token: str, *, dpop: Any = None, timeout: float = 10.0) -> None:
+        self._token = access_token
+        self.dpop = dpop
+        self._http = HttpClient("", timeout=timeout)
+
+    @property
+    def token_type(self) -> str:
+        return "DPoP" if self.dpop is not None else "Bearer"
+
+    def request(self, method: str, url: str, **kwargs: Any) -> Any:
+        """Send one request (``json``, ``data``, ``params``, ``headers``, ``timeout``); returns the ``requests.Response``."""
+        allowed = {k: kwargs[k] for k in ("json", "data", "params", "headers", "timeout") if k in kwargs}
+        return self._http.request(method, url, bearer=self._token, dpop=self.dpop, raw=True, **allowed)
+
+    def headers(self, method: str, url: str) -> Dict[str, str]:
+        """The headers for one request of your own HTTP client (a new proof; no retry)."""
+        if self.dpop is None:
+            return {"Authorization": f"Bearer {self._token}"}
+        return self.dpop.headers(method, url, self._token)
+
+    def __repr__(self) -> str:  # never shows the token
+        return f"SessionApiClient(token_type={self.token_type!r})"
+
+
+def _coerce_dpop_signer(value: Any) -> Any:
+    """``dpop=`` of the router: True, a DpopKey or a DpopProofSigner (or nothing)."""
+    if value is None or value is False:
+        return None
+    from lumoauth.dpop import DpopKey, DpopProofSigner
+
+    if isinstance(value, DpopProofSigner):
+        return value
+    if isinstance(value, DpopKey):
+        return DpopProofSigner(value)
+    if value is True:
+        return DpopProofSigner()
+    raise LumoAuthConfigError("dpop must be True, a DpopKey or a DpopProofSigner")
 
 
 # ─── Dependencies ──────────────────────────────────────────────────────────
@@ -551,6 +798,12 @@ def lumo_auth_router(
     post_logout_redirect: str = "/",
     custom_domain: Optional[str] = None,
     end_session_on_logout: bool = True,
+    use_par: bool = False,
+    response_mode: Optional[str] = None,
+    client_assertion: Any = None,
+    client_attestation: Any = None,
+    request_object_key: Any = None,
+    dpop: Any = None,
 ) -> APIRouter:
     """Build an APIRouter with /login, /callback, /logout mounted.
 
@@ -572,6 +825,13 @@ def lumo_auth_router(
     application. ``end_session_on_logout=False`` clears only the local
     session.
 
+    ``use_par=True`` sends the authorization parameters by a pushed
+    authorization request first (RFC 9126); the browser then carries only
+    ``client_id`` and ``request_uri``. ``response_mode="query.jwt"`` asks for a
+    signed authorization response (JARM), which the callback verifies.
+    ``client_assertion`` / ``client_attestation``, ``request_object_key`` and
+    ``dpop`` run a FAPI 2.0 sign-in (see :class:`LumoAuthFastAPI`).
+
     To use the :meth:`LumoAuthFastAPI.access_token` dependency, create a
     :class:`LumoAuthFastAPI` and call its :meth:`~LumoAuthFastAPI.router`.
     """
@@ -586,6 +846,12 @@ def lumo_auth_router(
         post_logout_redirect=post_logout_redirect,
         custom_domain=custom_domain,
         end_session_on_logout=end_session_on_logout,
+        use_par=use_par,
+        response_mode=response_mode,
+        client_assertion=client_assertion,
+        client_attestation=client_attestation,
+        request_object_key=request_object_key,
+        dpop=dpop,
     ).router()
 
 
@@ -616,6 +882,10 @@ def _absolute_url(request: Request, path: str) -> str:
     host = request.url.netloc
     return f"{scheme}://{host}{path}"
 
+
+# Response modes that the GET callback route can read.
+_JWT_RESPONSE_MODES = ("query.jwt", "jwt")
+_CALLBACK_RESPONSE_MODES = ("query", *_JWT_RESPONSE_MODES)
 
 _PROMPT_VALUES = frozenset({"none", "login", "consent", "select_account"})
 # One acr value: printable ASCII without spaces (RFC 6749 scope-token rules).

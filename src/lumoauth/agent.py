@@ -13,7 +13,7 @@ import requests
 from lumoauth.capabilities import any_capability_covers
 from lumoauth.client import LumoAuth
 from lumoauth.errors import LumoAuthApiError, LumoAuthConfigError
-from lumoauth.resources.agents import AgentMcpToolDecision
+from lumoauth.resources.agents import AgentMcpToolDecision, ConnectionToken
 from lumoauth.resources.approvals import ApprovalsResource
 from lumoauth.resources.delegation import DelegationResource
 from lumoauth.resources.jit import JitResource
@@ -244,11 +244,13 @@ class LumoAuthAgent:
 
         try:
             if self.client_assertion_signer is not None:
+                # The method itself, not one assertion: a use_dpop_nonce retry
+                # needs a new one (LumoAuth spends the jti on the first attempt).
                 body = self._client.auth.client_credentials(
                     self.client_id,
                     scopes=scopes,
                     dpop=self.dpop,
-                    client_assertion=self.client_assertion(),
+                    client_assertion=self.client_assertion,
                 )
             else:
                 body = self._client.auth.client_credentials(
@@ -513,6 +515,44 @@ class LumoAuthAgent:
             decision.allowed,
         )
         return decision
+
+    # =========================================================================
+    # Token vault: tokens for outside APIs
+    # =========================================================================
+
+    def list_connections(self) -> list[dict[str, Any]]:
+        """The token vault connections that this agent may use (no secrets).
+
+        Calls ``GET /agents/me/connections`` with the agent's own token.
+
+        Raises:
+            LumoAuthApiError: If the request fails (subclasses ``RuntimeError``).
+        """
+        self.ensure_authenticated()
+        try:
+            connections = self._client.agents.list_connections()
+        except LumoAuthApiError as exc:
+            _reraise_with_prefix(exc, "Listing connections failed")
+        logger.info("list_connections() → %d connection(s)", len(connections))
+        return connections
+
+    def get_connection_token(self, connection_id: str, *, user_id: str | None = None) -> ConnectionToken:
+        """A live third-party access token from the token vault.
+
+        Pass ``user_id`` (ID or e-mail address) for a user-delegated
+        connection; leave it out for a machine connection. The token is
+        never logged. See
+        :meth:`lumoauth.resources.agents.AgentsResource.get_connection_token`
+        for the errors; ``code`` keeps LumoAuth's code, such as
+        ``grant_not_found`` or ``agent_not_allowed``.
+        """
+        self.ensure_authenticated()
+        try:
+            token = self._client.agents.get_connection_token(connection_id, user_id=user_id)
+        except LumoAuthApiError as exc:
+            _reraise_with_prefix(exc, "Token vault request failed")
+        logger.info("get_connection_token(%s) → scopes=%s", connection_id, list(token.scopes))
+        return token
 
     # =========================================================================
     # Generic API requests

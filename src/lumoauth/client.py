@@ -71,11 +71,15 @@ class LumoAuth:
             when it yields a token it wins over ``api_key``.
         timeout: Default request timeout in seconds.
         skip_cert_validation: Disable TLS verification (local dev only).
-        client_id: Client ID of a confidential application. Only the
-            Personal Agent Protocol calls (``client.poppy``) use it: they
-            authenticate with HTTP Basic instead of the token or API key.
-        client_secret: The secret of that application. Its allowed scopes
-            must include ``poppy:verify``.
+        client_id: Client ID of an application. The calls that authenticate
+            the application use it when they are not given another one:
+            the Personal Agent Protocol calls (``client.poppy``), and in
+            ``client.auth`` introspection, the device and CIBA grants and
+            pushed authorization requests. They authenticate with the
+            client's credentials instead of the token or API key.
+        client_secret: The secret of that application (``poppy`` needs one
+            whose allowed scopes include ``poppy:verify``). It is kept by the
+            resources that use it and never shown in a ``repr``.
     """
 
     def __init__(
@@ -114,8 +118,11 @@ class LumoAuth:
             custom_domain=self.custom_domain,
         )
 
-        # Resource namespaces
-        self.auth = AuthResource(self._http)
+        client_secret = client_secret or os.environ.get("LUMOAUTH_CLIENT_SECRET") or None
+
+        # Resource namespaces. The client secret is kept by the resources
+        # that use it, not on the client.
+        self.auth = AuthResource(self._http, client_id=self.client_id, client_secret=client_secret)
         self.permissions = PermissionsResource(self._http)
         self.zanzibar = ZanzibarResource(self._http)
         self.abac = AbacResource(self._http)
@@ -124,11 +131,10 @@ class LumoAuth:
         self.jit = JitResource(self._http)
         self.approvals = ApprovalsResource(self._http)
         self.mcp = McpResource(self._http)
-        # The client secret is kept by the resource only, not on the client.
         self.poppy = PoppyResource(
             self._http,
             client_id=self.client_id,
-            client_secret=client_secret or os.environ.get("LUMOAUTH_CLIENT_SECRET") or None,
+            client_secret=client_secret,
         )
 
         self._api: Any = None

@@ -157,12 +157,40 @@ def test_spent_budget_raises_the_budget_error(body):
     assert err.body == body
 
 
-def test_budget_code_on_another_status_is_not_the_budget_error():
+def test_budget_code_names_the_class_whatever_the_status():
+    # sdk-contract/errors.json body_code_semantics: "whatever the HTTP status".
     client, session = make_client()
     session.queue(FakeResponse(403, {"error": "budget_exceeded"}))
-    with pytest.raises(LumoAuthPermissionDeniedError) as exc_info:
+    with pytest.raises(LumoAuthBudgetExceededError) as exc_info:
         client.request("GET", "/thing")
-    assert not isinstance(exc_info.value, LumoAuthBudgetExceededError)
+    assert exc_info.value.status_code == 403
+
+
+@pytest.mark.parametrize(
+    "code,cls,statuses",
+    [
+        ("invalid_client", LumoAuthAuthenticationError, (400, 401)),
+        ("unauthorized_client", LumoAuthPermissionDeniedError, (400, 403)),
+        ("access_denied", LumoAuthPermissionDeniedError, (400, 403)),
+    ],
+)
+def test_oauth_body_codes_raise_one_class_on_every_status(code, cls, statuses):
+    for status in statuses:
+        client, session = make_client()
+        session.queue(FakeResponse(status, {"error": code, "error_description": f"{code} text"}))
+        with pytest.raises(cls) as exc_info:
+            client.request("POST", "/orgs/acme/api/v1/oauth/token")
+        err = exc_info.value
+        assert type(err) is cls
+        assert (err.status_code, err.code, err.message) == (status, code, f"{code} text")
+
+
+def test_another_400_code_stays_a_plain_api_error():
+    client, session = make_client()
+    session.queue(FakeResponse(400, {"error": "invalid_grant"}))
+    with pytest.raises(LumoAuthApiError) as exc_info:
+        client.request("POST", "/orgs/acme/api/v1/oauth/token")
+    assert type(exc_info.value) is LumoAuthApiError
 
 
 def test_budget_error_without_a_response_has_the_contract_defaults():

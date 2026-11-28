@@ -36,8 +36,17 @@ if client.permissions.check("document.edit"):
   - [Check relationships (Zanzibar)](#check-relationships-zanzibar)
   - [Attribute-based checks (ABAC)](#attribute-based-checks-abac)
   - [Sign users in with OAuth](#sign-users-in-with-oauth)
+  - [Client authentication of an application](#client-authentication-of-an-application)
+  - [Introspect a token](#introspect-a-token)
+  - [Device sign-in](#device-sign-in)
+  - [Pushed authorization requests](#pushed-authorization-requests)
+  - [Sign-in approved on the user's phone (CIBA)](#sign-in-approved-on-the-users-phone-ciba)
+  - [Register a client (dynamic registration)](#register-a-client-dynamic-registration)
+  - [Signed requests and responses (JAR and JARM)](#signed-requests-and-responses-jar-and-jarm)
+  - [Client attestation](#client-attestation)
   - [FastAPI integration](#fastapi-integration)
   - [Agents](#agents)
+  - [Token vault: tokens for outside APIs](#token-vault-tokens-for-outside-apis)
   - [Human approvals](#human-approvals)
   - [Just-in-Time permissions](#just-in-time-permissions)
   - [Delegation and token exchange](#delegation-and-token-exchange)
@@ -328,8 +337,8 @@ code can therefore keep credentials out of the source.
 | `LUMOAUTH_API_KEY` | `LumoAuth` | Organization API key, sent as `X-API-Key` | none |
 | `AGENT_CLIENT_ID` | `LumoAuthAgent` | The agent's OAuth client ID | none; required |
 | `AGENT_CLIENT_SECRET` | `LumoAuthAgent` | The agent's OAuth client secret | none; required |
-| `LUMOAUTH_CLIENT_ID` | `LumoAuth` | Client ID of a confidential application, for the `client.poppy` calls | none; needed by `client.poppy` |
-| `LUMOAUTH_CLIENT_SECRET` | `LumoAuth` | The secret of that application | none; needed by `client.poppy` |
+| `LUMOAUTH_CLIENT_ID` | `LumoAuth` | Client ID of an application, for the `client.poppy` calls and the application calls of `client.auth` | none; needed by `client.poppy` |
+| `LUMOAUTH_CLIENT_SECRET` | `LumoAuth` | The secret of that application | none; needed by `client.poppy` and by a confidential client |
 
 ```python
 # Explicit arguments…
@@ -350,8 +359,8 @@ client = LumoAuth()
 | `token_provider` | `Callable[[], str \| None]` | none | Returns a bearer token for each request; wins over `api_key` |
 | `timeout` | `float` | `30` | Request timeout in seconds |
 | `skip_cert_validation` | `bool` | `False` | Turns off the checks of TLS certificates. Use it for local development only. |
-| `client_id` | `str` | `LUMOAUTH_CLIENT_ID` | Client ID of a confidential application. Only the `client.poppy` calls use it. |
-| `client_secret` | `str` | `LUMOAUTH_CLIENT_SECRET` | The secret of that application. Its allowed scopes must include `poppy:verify`. |
+| `client_id` | `str` | `LUMOAUTH_CLIENT_ID` | Client ID of an application. The `client.poppy` calls use it, and the `client.auth` calls that authenticate an application use it when they are given no other: `introspect`, the device and CIBA grants, `push_authorization_request`. |
+| `client_secret` | `str` | `LUMOAUTH_CLIENT_SECRET` | The secret of that application. For `client.poppy` its allowed scopes must include `poppy:verify`. A call that names another `client_id` never uses it. |
 
 `LumoAuthAgent` takes `base_url`, `org_id`, `custom_domain`, `client_id`,
 `client_secret` and `skip_cert_validation`. It raises `LumoAuthConfigError` when it cannot find a
@@ -559,6 +568,283 @@ tokens = client.auth.client_credentials(
 When the application lists audience URIs, the address must be one of them or
 start with one. LumoAuth refuses any other address with `invalid_target`.
 
+### Client authentication of an application
+
+Introspection, the device and CIBA grants and pushed authorization requests
+authenticate your application as the token endpoint does. Give the client's
+credentials once, when you create the client, or per call:
+
+```python
+client = LumoAuth(org_id="acme-corp", client_id="client_…", client_secret="…")
+info = client.auth.introspect(token)                       # uses the configured client
+
+info = client.auth.introspect(token, client_id="client_other", client_secret="…")
+```
+
+A call that names its own `client_id` uses only the credentials that it is
+given, never the configured secret. Choose one method per call:
+
+| Argument | Method | What is sent |
+|---|---|---|
+| `client_secret` | `client_secret_basic` (default) | HTTP Basic with the client ID and secret |
+| `client_secret` + `client_auth_method="client_secret_post"` | `client_secret_post` | `client_id` and `client_secret` in the form |
+| `client_assertion` | `private_key_jwt` | `client_id`, `client_assertion_type` and `client_assertion` in the form |
+| `client_attestation` | `attest_jwt_client_auth` | The two attestation headers, and `client_id` in the form (see [Client attestation](#client-attestation)) |
+| none, only `client_id` | public client | `client_id` in the form |
+
+`client_assertion` takes a signed JWT, a `ClientAssertionSigner` or a
+function without arguments that returns a new JWT. With a signer, the SDK
+signs a new assertion for every request, with the issuer as `aud`. Use a
+signer or a function for the polls of the device and CIBA grants: each
+assertion works once, and the SDK rejects a single JWT there. A signer or a
+function also gives the retry after a `use_dpop_nonce` answer a new
+assertion (and a `ClientAttestation` a new proof): LumoAuth uses up the
+assertion of the first attempt. A single JWT is sent again as it is there.
+
+LumoAuth answers a failed client authentication with `invalid_client`. It
+raises `LumoAuthAuthenticationError` for a `400` and for a `401` answer;
+`status_code` tells them apart.
+
+### Introspect a token
+
+A resource server that receives an opaque token asks LumoAuth whether the
+token is active (RFC 7662):
+
+```python
+info = client.auth.introspect(token, token_type_hint="access_token")
+if not info.active:
+    ...                                  # expired, revoked, unknown, or not for this client
+print(info.sub, info.client_id, info.scopes, info.audiences, info.exp)
+```
+
+`{"active": false}` is a normal answer, so `introspect()` returns it as
+`TokenIntrospection(active=False)` and raises nothing. LumoAuth answers
+`active: true` only to the client that the token was issued to, or to a
+resource that the token's `aud` names. An agent introspects with its own ID
+and secret the same way. For an `at+jwt` access token,
+[local verification](#verify-a-lumoauth-token-in-your-mcp-server) needs no
+request.
+
+### Device sign-in
+
+A CLI, a TV or an agent on a host without a browser signs a person in with
+the device authorization grant (RFC 8628). The application needs the grant
+type `urn:ietf:params:oauth:grant-type:device_code`.
+
+```python
+client = LumoAuth(org_id="acme-corp", client_id="client_…")   # a public client
+start = client.auth.device_authorization(scope=["openid", "offline_access"])
+print(f"Open {start.verification_uri} and enter {start.user_code}")
+
+tokens = client.auth.poll_device_token(start)      # blocks until the person answers
+```
+
+`poll_device_token()` waits `interval` seconds (5 when LumoAuth names none)
+before each request. It adds 5 seconds for each `slow_down` answer, keeps
+polling on `authorization_pending` and makes no request after `expires_in`.
+The outcome:
+
+| Outcome | Result |
+|---|---|
+| The person approved | The token response (`access_token`, `refresh_token`, …) |
+| The person denied (`access_denied`) | `LumoAuthApprovalDeniedError` |
+| `expired_token`, the deadline passed, or `cancel` was set | `LumoAuthApprovalTimeoutError` |
+| Any other answer | The usual API error, such as `LumoAuthApiError` with `invalid_grant` |
+
+A public client sends only `client_id`. A confidential client authenticates
+as described in [Client authentication](#client-authentication-of-an-application);
+with `private_key_jwt`, pass a `ClientAssertionSigner`, because each poll is
+a new token request. `cancel=threading.Event()` stops the wait from another
+thread. `dpop=` makes the token DPoP-bound. `sleep` and `clock` replace
+`time.sleep` and `time.monotonic` in tests.
+
+### Pushed authorization requests
+
+With a pushed authorization request (RFC 9126), your server sends the
+sign-in parameters to LumoAuth first. The browser then carries only the
+client ID and a reference. This keeps the parameters away from the browser
+and is required for an application with **Require PAR** and for FAPI 2.0.
+
+```python
+pushed = client.auth.push_authorization_request(
+    {
+        "redirect_uri": "https://app.example.com/callback",
+        "scope": "openid profile",
+        "state": state,
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+    }
+)   # uses the configured client_id and client_secret
+url = client.auth.authorization_url(request_uri=pushed.request_uri)
+# https://…/oauth/authorize?client_id=client_…&request_uri=urn:ietf:params:oauth:request_uri:…
+```
+
+The application authenticates as described in
+[Client authentication](#client-authentication-of-an-application), and the
+SDK sends `client_id` in the body too. `response_type` defaults to `code`.
+A `request_uri` works once, for `expires_in` seconds (600). `dpop=` binds
+the authorization code to a DPoP key. To push a signed request object,
+see [Signed requests and responses](#signed-requests-and-responses-jar-and-jarm).
+The [FastAPI integration](#fastapi-integration) does all of this with
+`use_par=True`.
+
+### Sign-in approved on the user's phone (CIBA)
+
+A call centre or a back office can ask a known user to approve a sign-in on
+their own device: OpenID CIBA in poll mode. LumoAuth reaches the user by
+push, or by an e-mail that links to the organization's sign-in requests
+page. The application must be confidential and have CIBA turned on.
+
+```python
+started = client.auth.backchannel_authorize(
+    login_hint="ada@acme.com",              # or id_token_hint=, or login_hint_token=
+    scope="openid profile",
+    binding_message="Code 4821",            # shown to the user; show it on your screen too
+)
+tokens = client.auth.poll_backchannel_token(started)
+```
+
+Name the user with exactly one hint. `requested_expiry` asks for another
+lifetime in seconds, and `acr_values` for a stronger sign-in. Polling uses
+the grant `urn:openid:params:grant-type:ciba` and the rules and errors of
+[device sign-in](#device-sign-in): `access_denied` raises
+`LumoAuthApprovalDeniedError`, `expired_token` and the deadline raise
+`LumoAuthApprovalTimeoutError`. LumoAuth gives an unknown user an answer of
+the same shape, which then expires, so the answer does not show whether the
+user exists.
+
+### Register a client (dynamic registration)
+
+MCP clients and agents can register an OAuth client themselves (RFC 7591),
+and read it back with the registration access token (RFC 7592):
+
+```python
+reg = client.auth.register_client(
+    {
+        "client_name": "Acme MCP client",
+        "application_type": "native",                 # loopback or custom-scheme redirect URIs
+        "redirect_uris": ["http://127.0.0.1:33418/callback"],
+        "grant_types": ["authorization_code", "refresh_token"],
+        "token_endpoint_auth_method": "none",
+    },
+    initial_access_token=os.environ.get("LUMOAUTH_INITIAL_ACCESS_TOKEN"),
+)
+save_secret(reg.client_id, reg.client_secret, reg.registration_access_token)  # shown once
+config = client.auth.get_client_configuration(reg)     # or (client_id, registration_access_token)
+```
+
+The request sends `initial_access_token` as a bearer token when you give one.
+Otherwise it sends the client's API key, which needs the scope
+`admin:clients:register`. Without either, registration works only when the
+organization allows open registration. `ClientRegistration` leaves
+`client_secret` and `registration_access_token` out of its `repr`, so a
+printed or logged result shows neither. LumoAuth rejects unsupported
+metadata with `invalid_client_metadata` (a `LumoAuthApiError`); a web client
+needs https redirect URIs.
+
+### Signed requests and responses (JAR and JARM)
+
+High-assurance and FAPI 2.0 "Advanced" applications sign the authorization
+request with their own key (JAR, RFC 9101) and ask LumoAuth to sign the
+response (JARM). Register the application's public key set first, for
+example `ClientAssertionSigner.jwks()`. Needs `cryptography`
+(`pip install "lumoauth[verify]"`).
+
+```python
+from lumoauth import ClientAssertionSigner, DpopProofSigner, LumoAuth
+
+key = ClientAssertionSigner.from_pem(open("app-key.pem").read(), key_id="app-key-1", alg="PS256")
+client = LumoAuth(org_id="acme-corp", client_id="client_…")
+dpop = DpopProofSigner()
+
+request = client.auth.create_request_object(
+    {
+        "redirect_uri": "https://app.example.com/callback",
+        "scope": "openid profile",
+        "state": state,
+        "nonce": nonce,
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+        "response_mode": "query.jwt",          # ask for a signed response
+    },
+    key=key,
+)
+pushed = client.auth.push_authorization_request({"request": request}, client_assertion=key, dpop=dpop)
+redirect(client.auth.authorization_url(request_uri=pushed.request_uri))
+
+# In the callback: the only parameter is `response`.
+answer = client.auth.verify_authorization_response(query["response"], expected_state=state)
+if answer.error:
+    raise RuntimeError(answer.error_description or answer.error)
+tokens = client.auth.exchange_code(
+    answer.code, "https://app.example.com/callback",
+    client_id="client_…", client_assertion=key, code_verifier=verifier, dpop=dpop,
+)
+```
+
+`create_request_object()` signs a JWT with the header
+`typ: oauth-authz-req+jwt`, `alg` and `kid`. Its claims are the parameters,
+plus `client_id`, `iss` (the client ID), `aud` (the issuer), `iat`, `nbf`,
+`exp` (5 minutes by default, `lifetime` at most 600 seconds) and a random
+`jti`. `key` is a `ClientAssertionSigner` (its `alg` and `key_id` are then
+the defaults), a `cryptography` private key or a PEM text. LumoAuth accepts
+RS256 to RS512, PS256 to PS512 and ES256 to ES512 (PS256 is the FAPI choice
+for RSA); the SDK rejects EdDSA, HMAC and `none`.
+
+`verify_authorization_response()` checks the signature against the
+organization's keys (read through its discovery document and cached), `alg`,
+`iss`, `aud` (your client ID), `exp` and `state`. It returns
+`AuthorizationResponse` with `code`, `state`, `iss`, `error` and
+`error_description`; an error answer of LumoAuth comes back in `error`. A
+rejected response raises `LumoAuthTokenError` with one of these codes:
+`RESPONSE_MALFORMED`, `RESPONSE_BAD_ALG`, `RESPONSE_BAD_SIGNATURE`,
+`RESPONSE_WRONG_ISSUER`, `RESPONSE_WRONG_AUDIENCE`, `RESPONSE_EXPIRED`,
+`RESPONSE_STATE_MISMATCH`, `TOKEN_UNKNOWN_KEY` or `TOKEN_KEYS_UNAVAILABLE`.
+Outside a client, use `lumoauth.jarm.AuthorizationResponseVerifier` or
+`verify_authorization_response(response, client_id=…, issuer=…)`.
+
+A FAPI 2.0 application authenticates with its key, not a secret, and its
+tokens are DPoP-bound. `exchange_code()` and `refresh_token()` therefore take
+`client_assertion` and `client_attestation` too.
+
+### Client attestation
+
+With attestation-based client authentication (`attest_jwt_client_auth`),
+every installed copy of an app, or every agent instance, has its own key
+pair instead of a shared secret. Your attester signs a Client Attestation
+JWT for the instance and its public key (`cnf.jwk`). For each request, the
+instance proves that it holds the key with a new proof of possession. The
+application needs **Attestation-based client auth** turned on, with the
+attester's issuer and key set. Needs `cryptography`.
+
+```python
+from lumoauth import ClientAttestation
+
+attestation = ClientAttestation(attestation_jwt, instance_key)   # from your attester; instance_key stays on the device
+tokens = client.auth.client_credentials(attestation.client_id, client_attestation=attestation,
+                                        scopes=["reports:send"])
+info = client.auth.introspect(token, client_attestation=attestation)
+```
+
+A `ClientAttestation` signs a new proof for each request:
+
+- header `typ: oauth-client-attestation-pop+jwt` and `alg`, signed with the
+  instance key (RS256 to RS512, PS256 to PS512, ES256 to ES512; LumoAuth
+  accepts no EdDSA proof);
+- `iss` = the client ID (the attestation's `sub`), `aud` = the issuer as the
+  only value, `iat`, `exp` (60 seconds by default, `lifetime` at most 600),
+  a random `jti`, and `challenge` when you pass one.
+
+It checks the attestation first: `typ`, `sub`, and that `cnf.jwk` is the
+public key of `instance_key`. The SDK sends the attestation as it is and
+never signs one: that is the attester's job. Every call that authenticates
+an application takes `client_attestation=`: `client_credentials`,
+`token_exchange`, `exchange_code`, `refresh_token`, `introspect`,
+`push_authorization_request` and the device and CIBA calls. The SDK sends
+`client_id` in the body too, as LumoAuth needs it.
+`client.auth.client_attestation_headers(attestation, instance_key, challenge=…)`
+returns the two headers for one request of your own; a proof works once.
+
 ### FastAPI integration
 
 > Requires `pip install "lumoauth[fastapi]"`.
@@ -717,6 +1003,82 @@ answered with 400 `invalid_request`. These parameters can only ask for a
 stricter sign-in or give a hint; LumoAuth checks `resource` against the
 application.
 
+**Pushed authorization requests.** With `use_par=True` the login route first
+sends the sign-in parameters to LumoAuth with the client's credentials
+(RFC 9126). The browser then gets an address with only `client_id` and
+`request_uri`. Turn it on for an application with **Require PAR** or a FAPI
+2.0 profile; LumoAuth rejects such an application's sign-in without it.
+
+```python
+app.include_router(
+    lumo_auth_router(base_url=..., organization=..., client_id=..., client_secret=..., use_par=True),
+    prefix="/auth",
+)
+```
+
+When LumoAuth rejects the pushed request, the login route answers `502` with
+LumoAuth's `error` and `error_description`. When LumoAuth cannot be reached,
+it answers `503` `temporarily_unavailable`. A public client (no
+`client_secret`) pushes with its `client_id` alone.
+
+**Signed authorization responses.** With `response_mode="query.jwt"` (or
+`"jwt"`) the login route asks LumoAuth to sign the response (JARM). The
+callback then accepts only the `response` parameter. It verifies the
+signature, `iss`, `aud` (the client ID), `exp` and the `state` of this
+sign-in before it uses the code, and rejects a plain `code` with `400`. A
+rejected response is answered with `400` `invalid_response`. When the keys of
+LumoAuth cannot be read, the answer is `503`. The callback route takes GET
+requests, so `form_post.jwt` and `fragment.jwt` are rejected when you create
+the router. Install `lumoauth[fastapi,verify]`.
+
+**FAPI 2.0.** The router runs a FAPI 2.0 "Advanced" sign-in when you give it
+the application's key and a DPoP key:
+
+```python
+from lumoauth import ClientAssertionSigner
+from lumoauth.dpop import DpopKey
+from lumoauth.fastapi import LumoAuthFastAPI, SessionApiClient
+
+key = ClientAssertionSigner.from_pem(open("app-key.pem").read(), key_id="app-key-1", alg="PS256")
+lumo = LumoAuthFastAPI(
+    base_url=..., organization=..., client_id=...,
+    client_assertion=key,            # private_key_jwt: a new assertion for every request
+    request_object_key=key,          # the sign-in parameters as a signed request object (JAR)
+    use_par=True,                    # ... sent by a pushed authorization request
+    response_mode="query.jwt",       # a signed response (JARM), verified by the callback
+    dpop=DpopKey.from_pem(open("dpop-key.pem").read()),
+)
+app.include_router(lumo.router(), prefix="/auth")
+
+@app.get("/orders")
+def orders(api: SessionApiClient = Depends(lumo.api_client)):
+    return api.request("GET", "https://api.example.com/orders").json()
+```
+
+- `client_assertion` (a `ClientAssertionSigner`, or a function that returns
+  a new assertion) authenticates PAR, the code exchange, the refresh and the
+  revocation at sign-out. `client_attestation` (a `ClientAttestation`) is the
+  other choice.
+- `request_object_key` signs the parameters (a `ClientAssertionSigner`, a
+  `cryptography` key or a PEM text); only the request object is pushed.
+- `dpop` (`True`, a `DpopKey` or a `DpopProofSigner`) adds a DPoP proof to
+  PAR, the code exchange, the refresh and userinfo, so the tokens are
+  DPoP-bound. With several worker processes, load the same key in each one:
+  a token is bound to one key.
+- `Depends(lumo.api_client)` gives a `SessionApiClient` for your API calls
+  with the user's token. It refreshes the token like `access_token`, signs a
+  new DPoP proof for each request (`ath`, the latest nonce of that origin)
+  and retries a `use_dpop_nonce` answer once. `api.headers(method, url)`
+  builds the headers for your own HTTP client. Without `dpop` it sends
+  `Bearer`.
+- Every request that LumoAuth answers with `use_dpop_nonce` is sent again
+  with a new assertion or attestation proof.
+- When you create the router, it rejects a `client_secret` next to a key, a
+  single signed assertion or a ready header pair (each works once), and a
+  `request_object_key` without `use_par`.
+- The ID token stays in the session across a refresh (when the refresh
+  answer has none), so the sign-out still sends `id_token_hint`.
+
 | Name | Purpose |
 |---|---|
 | `lumo_auth_router(...)` | Builds the router. See the [API reference](#lumoauthfastapi) for every argument. |
@@ -870,6 +1232,42 @@ agent.register(
 The lower-level `client.agents.register(name, client_id=…, …)` does the same
 with any credential. A user access token needs the `admin:agents:write` scope
 for it.
+
+### Token vault: tokens for outside APIs
+
+An agent calls an outside API (Google, GitHub, Slack, …) with a token that
+LumoAuth keeps in its token vault. An administrator adds the connection in
+the portal and names the agents that may use it; for a user-delegated
+connection, each user links their account and allows the agent.
+
+```python
+agent = LumoAuthAgent()
+for connection in agent.list_connections():
+    print(connection["connection_id"], connection["name"], connection["user_delegated"])
+
+token = agent.get_connection_token("conn_1f3a9c2b7d8e4a5f6b0c1d2e", user_id="alice@acme.com")
+requests.get("https://www.googleapis.com/drive/v3/files", headers={"Authorization": f"Bearer {token.access_token}"})
+```
+
+`get_connection_token()` returns `ConnectionToken` (`access_token`,
+`token_type`, `expires_at`, `expires_at_datetime`, `scopes`, `raw`). The
+access token is not in its `repr`, and the SDK never logs it. LumoAuth
+refreshes a token that is about to expire before it answers; refresh tokens
+never leave LumoAuth. Leave out `user_id` for a machine connection.
+
+| Code | Class | Meaning |
+|---|---|---|
+| `grant_not_found` | `LumoAuthNotFoundError` | The user has not linked this connection |
+| `connection_not_found` | `LumoAuthNotFoundError` | No connection with this ID |
+| `agent_not_allowed` | `LumoAuthPermissionDeniedError` | The connection does not allow this agent |
+| `delegation_not_permitted` | `LumoAuthPermissionDeniedError` | The agent may not act on behalf of users |
+| `delegation_not_allowed` | `LumoAuthPermissionDeniedError` | The user did not allow this agent on their account |
+| `insufficient_scope` | `LumoAuthPermissionDeniedError` | The agent's token was narrowed with `scope`; use the full credential |
+| `grant_revoked`, `grant_expired`, `refresh_failed` | `LumoAuthApiError` (409) | The user must link the account again |
+| `budget_exceeded` | `LumoAuthBudgetExceededError` | The agent's budget is spent |
+
+`client.agents.list_connections()` and `client.agents.get_connection_token()`
+make the same calls with any agent credential of a `LumoAuth` client.
 
 ### Human approvals
 
@@ -1369,7 +1767,11 @@ api = LumoAuth(org_id="acme-corp", token_provider=lambda: result.access_token)
   must be covered by a capability, or LumoAuth answers 400 `invalid_scope`.
   Without it the token carries every capability.
 - `dpop=` (a `DpopProofSigner`) binds the token to a key. An agent
-  registered with DPoP-bound tokens needs it.
+  registered with DPoP-bound tokens needs it. With `dpop=`, pass the function
+  instead of one token: `attest(AGENT_ID, github_oidc_token, dpop=signer)`.
+  When LumoAuth asks for a DPoP nonce, it has already used the first OIDC
+  token, so the SDK's retry needs a new one; a token given as a string is
+  sent again and refused.
 - The request carries no credential of the client: the OIDC token is the
   proof. A refused token raises `LumoAuthAuthenticationError` with the code
   `attestation_rejected`. LumoAuth gives this one answer for an unknown
@@ -1872,11 +2274,11 @@ care about.
 ```
 LumoAuthError                        .message, .code
 ├── LumoAuthApiError                 any non-2xx response: .status_code, .body
-│   ├── LumoAuthAuthenticationError  401: the credential is missing, invalid or expired
-│   ├── LumoAuthPermissionDeniedError 403: not allowed; .required_scopes
+│   ├── LumoAuthAuthenticationError  401, or the body code invalid_client: the credential is missing, invalid or expired
+│   ├── LumoAuthPermissionDeniedError 403, or the body code unauthorized_client or access_denied: not allowed; .required_scopes
 │   ├── LumoAuthNotFoundError        404: the resource does not exist
 │   └── LumoAuthRateLimitError       429: too many requests; .retry_after (seconds)
-│       └── LumoAuthBudgetExceededError 429 with the body code budget_exceeded: the agent's budget is used up
+│       └── LumoAuthBudgetExceededError the body code budget_exceeded (429): the agent's budget is used up
 ├── LumoAuthValidationError          bad input, or a response of the wrong shape; .issues
 │   └── LumoAuthTokenError           an access token or DPoP proof failed local verification; .code says why
 ├── LumoAuthConfigError              missing or invalid configuration
@@ -1897,6 +2299,14 @@ LumoAuthError                        .message, .code
   `retry_after` is the number of seconds until the spent window starts again.
   The class is a `LumoAuthRateLimitError`, so an `except
   LumoAuthRateLimitError` clause catches it too.
+- Four body codes choose the class whatever the HTTP status is, because the
+  OAuth endpoints answer them with `400` or `401` (RFC 6749 §5.2):
+  `invalid_client` raises `LumoAuthAuthenticationError`,
+  `unauthorized_client` and `access_denied` raise
+  `LumoAuthPermissionDeniedError`, and `budget_exceeded` raises
+  `LumoAuthBudgetExceededError`. `status_code` keeps the status. The polls of
+  the device and CIBA grants raise `LumoAuthApprovalDeniedError` for
+  `access_denied` instead.
 - `message` comes from `error_description`, `message`, `detail` or `error`.
 - `body` is the decoded response body.
 
@@ -1948,14 +2358,25 @@ LumoAuth(*, api_key=None, base_url=None, org_id=None, token_provider=None,
 
 | Method | What it does | Credential |
 |---|---|---|
-| `authorization_url(*, client_id, redirect_uri, scope="openid profile email", state=None, response_type="code", code_challenge=None, code_challenge_method=None, prompt=None, access_type=None, extra=None)` | Builds the URL for the authorization-code flow | none (no request) |
-| `exchange_code(code, redirect_uri, *, client_id, client_secret=None, code_verifier=None)` | Exchanges an authorization code for tokens | form body |
-| `refresh_token(refresh_token, *, client_id, client_secret=None, scopes=None)` | Refreshes an access token | form body |
-| `client_credentials(client_id, client_secret=None, scopes=None, dpop=None, *, client_assertion=None, resource=None)` | Client-credentials grant; `dpop` (a `DpopProofSigner`) makes the token DPoP-bound; `resource` (RFC 8707) becomes the token's `aud` | form body |
-| `token_exchange(subject_token, *, actor_token=None, audience=None, scopes=None, subject_token_type=ACCESS_TOKEN_TYPE, actor_token_type=ACCESS_TOKEN_TYPE, resource=None, dpop=None, client_id=None, client_secret=None, client_assertion=None, client_auth_method="client_secret_basic")` | RFC 8693 token exchange; `resource` becomes `aud`; `dpop` binds the new token; `client_id` with `client_secret` or `client_assertion` authenticates an application | form body, or HTTP Basic |
-| `revoke(token, *, token_type_hint=None, client_id=None, client_secret=None)` | Revokes an access or refresh token | form body |
+| `authorization_url(*, client_id=None, redirect_uri=None, scope="openid profile email", state=None, response_type="code", code_challenge=None, code_challenge_method=None, prompt=None, access_type=None, extra=None, request_uri=None)` | Builds the URL for the authorization-code flow; with `request_uri` it carries only `client_id` and `request_uri`. `client_id` defaults to the configured one | none (no request) |
+| `push_authorization_request(params, *, client_id=None, client_secret=None, client_assertion=None, client_attestation=None, client_auth_method="client_secret_basic", dpop=None)` | RFC 9126 pushed authorization request; `params` are the authorization parameters or a signed `request`; returns `PushedAuthorizationRequest` (`request_uri`, `expires_in`, `raw`) | [client authentication](#client-authentication-of-an-application) |
+| `exchange_code(code, redirect_uri, *, client_id, client_secret=None, code_verifier=None, dpop=None, client_assertion=None, client_attestation=None)` | Exchanges an authorization code for tokens | form body; or `private_key_jwt` / attestation |
+| `refresh_token(refresh_token, *, client_id, client_secret=None, scopes=None, dpop=None, client_assertion=None, client_attestation=None)` | Refreshes an access token | the same |
+| `client_credentials(client_id, client_secret=None, scopes=None, dpop=None, *, client_assertion=None, resource=None, client_attestation=None)` | Client-credentials grant; `dpop` (a `DpopProofSigner`) makes the token DPoP-bound; `resource` (RFC 8707) becomes the token's `aud`; one of `client_secret`, `client_assertion` (a JWT, a `ClientAssertionSigner` or a function) and `client_attestation` | form body, or the attestation headers |
+| `token_exchange(subject_token, *, actor_token=None, audience=None, scopes=None, subject_token_type=ACCESS_TOKEN_TYPE, actor_token_type=ACCESS_TOKEN_TYPE, resource=None, dpop=None, client_id=None, client_secret=None, client_assertion=None, client_auth_method="client_secret_basic", client_attestation=None)` | RFC 8693 token exchange; `resource` becomes `aud`; `dpop` binds the new token; `client_id` with `client_secret` or `client_assertion` authenticates an application | form body, or HTTP Basic |
+| `revoke(token, *, token_type_hint=None, client_id=None, client_secret=None, client_assertion=None, client_attestation=None)` | Revokes an access or refresh token | form body; or `private_key_jwt` / attestation |
+| `introspect(token, *, token_type_hint=None, client_id=None, client_secret=None, client_assertion=None, client_attestation=None, client_auth_method="client_secret_basic")` | RFC 7662 introspection; returns `TokenIntrospection` (`active`, `scope`, `scopes`, `client_id`, `sub`, `username`, `token_type`, `exp`, `iat`, `nbf`, `iss`, `aud`, `audiences`, `jti`, `act`, `raw`); `active=False` is a result, not an error | [client authentication](#client-authentication-of-an-application) |
+| `device_authorization(*, client_id=None, scope=None, resource=None, client_secret=None, client_assertion=None, client_attestation=None, client_auth_method="client_secret_basic")` | Starts the RFC 8628 device grant; returns `DeviceAuthorization` (`device_code`, `user_code`, `verification_uri`, `verification_uri_complete`, `expires_in`, `interval`, `raw`) | public `client_id`, or [client authentication](#client-authentication-of-an-application) |
+| `poll_device_token(device_code, *, interval=None, expires_in=None, client_id=None, …, dpop=None, cancel=None, sleep=None, clock=None)` | Polls the token endpoint until the person answered (`slow_down` adds 5 s); returns the tokens; raises `LumoAuthApprovalDeniedError` or `LumoAuthApprovalTimeoutError` | the same |
+| `backchannel_authorize(*, login_hint=None, id_token_hint=None, login_hint_token=None, scope="openid", binding_message=None, requested_expiry=None, acr_values=None, client_id=None, …)` | Starts an OpenID CIBA request (poll mode); returns `BackchannelAuthorization` (`auth_req_id`, `expires_in`, `interval`, `raw`) | [client authentication](#client-authentication-of-an-application) |
+| `poll_backchannel_token(auth_req_id, *, interval=None, expires_in=None, client_id=None, …, dpop=None, cancel=None, sleep=None, clock=None)` | Polls with the CIBA grant until the user answered; the rules and errors of `poll_device_token` | the same |
+| `register_client(metadata, *, initial_access_token=None)` | RFC 7591 registration; returns `ClientRegistration` (`client_id`, `client_secret`, `registration_access_token`, `registration_client_uri`, `client_secret_expires_at`, `client_id_issued_at`, `metadata`; the two secrets are not in the `repr`) | initial access token, else the API key, else none |
+| `get_client_configuration(client_id, registration_access_token=None)` | RFC 7592 read of the stored metadata; takes a `ClientRegistration` too | registration access token |
+| `client_attestation_headers(attestation, instance_key, *, alg=None, challenge=None, client_id=None)` | The `OAuth-Client-Attestation` and `OAuth-Client-Attestation-PoP` headers for one request (a new proof for the issuer). Needs `cryptography` | none (no request) |
+| `create_request_object(params, *, key, alg=None, kid=None, client_id=None, lifetime=300)` | Signs a JAR request object (`typ` `oauth-authz-req+jwt`, `aud` = the issuer); send it as `request` to `push_authorization_request`. Needs `cryptography` | none (no request) |
+| `verify_authorization_response(response, *, client_id=None, expected_state=None, now=None)` | Verifies a JARM `response` (signature, `alg`, `iss`, `aud`, `exp`, `state`); returns `AuthorizationResponse` (`code`, `state`, `iss`, `error`, `error_description`, `params`, `claims`, `ok`); raises `LumoAuthTokenError` (`RESPONSE_*`) | none (reads the organization's keys) |
 | `end_session_url(*, id_token_hint=None, post_logout_redirect_uri=None, state=None)` | Builds the OpenID Connect end-session URL (RP-initiated logout). Send the browser there to end the LumoAuth session | none (no request) |
-| `userinfo(access_token=None)` | OpenID Connect UserInfo | bearer token |
+| `userinfo(access_token=None, *, dpop=None)` | OpenID Connect UserInfo; with `dpop` the token goes out with the DPoP scheme and a proof | bearer or DPoP token |
 
 #### `client.permissions`
 
@@ -2003,7 +2424,9 @@ needs `authz:check`. Passing both raises `LumoAuthValidationError`.
 | `me()` (alias `get_current()`) | `identity`, `capabilities` and `workspace` |
 | `authorize_mcp_tool(server_id, tool)` | Asks whether the calling agent may run a tool on a registered MCP server; returns `AgentMcpToolDecision`, with `allowed=False` for a deny |
 | `register(name, *, client_id, description=None, capabilities=None, jwks_uri=None)` | Creates or updates an agent record; a user token needs `admin:agents:write` |
-| `attest(agent_id, attestation_token, *, scopes=None, dpop=None)` | Workload attestation: exchanges the workload's OIDC token for an access token of the agent and returns `WorkloadAttestation` (`access_token`, `token_type`, `expires_in`, `scope`, `scopes`, `identity`, `raw`). Sends no credential of the client |
+| `list_connections()` | The token vault connections that the calling agent may use: `connection_id`, `name`, `provider`, `provider_label`, `grant_mode`, `scopes`, `user_delegated`, `machine_grant_status`, `linked_users` |
+| `get_connection_token(connection_id, *, user_id=None)` | A live third-party token of a connection; returns `ConnectionToken` (`access_token` not in the `repr`, `token_type`, `expires_at`, `expires_at_datetime`, `scopes`, `raw`) |
+| `attest(agent_id, attestation_token, *, scopes=None, dpop=None)` | Workload attestation: exchanges the workload's OIDC token (or a function that fetches a new one per attempt) for an access token of the agent and returns `WorkloadAttestation` (`access_token`, `token_type`, `expires_in`, `scope`, `scopes`, `identity`, `raw`). Sends no credential of the client |
 | `info()` | The userinfo claims of the agent |
 | `capabilities()` | The agent's capability slugs |
 | `budget()` | The agent's budget policy (`{}` when none) |
@@ -2091,6 +2514,8 @@ LumoAuthAgent(base_url=None, org_id=None, client_id=None, client_secret=None,
 | `ask(action, context=None, *, traceparent=None)`, `is_allowed(...)` | Ask API |
 | `get_identity()` | `GET /agents/me` |
 | `authorize_mcp_tool(server_id, tool)` | Asks whether this agent may run a tool on a registered MCP server; returns `AgentMcpToolDecision` |
+| `list_connections()` | The token vault connections that this agent may use (no secrets) |
+| `get_connection_token(connection_id, *, user_id=None)` | A third-party access token from the token vault; returns `ConnectionToken` |
 | `api_request(method, endpoint, *, data=None, json=None, params=None, timeout=30)` | Authenticated request; returns `requests.Response` |
 | `register(name, description=None, capabilities=None, jwks_uri=None)` | Creates or updates the agent record |
 | `get_mcp_token(mcp_server_id)` | MCP token bound to the server's https URL, or `None` (deprecated, with a `FutureWarning`) when the exchange fails; DPoP-bound when the agent has `dpop`. Prefer `get_mcp_credential()` |
@@ -2183,6 +2608,18 @@ a query string.
 | `JitTokenVerifier(issuer=None, *, org_id=None, custom_domain=None, jwks=None, fetch=None, clock_skew=60)` | A JIT token verifier with its own JWKS cache; `verify(token, *, caller=None)` |
 | `JitTokenClaims` | `authorization_details`, `covers(type, *, actions=None, locations=None, identifier=None)`, `subject`, `agent_id`, `exp`, `jti`, `task_id`, `request_id`, `claims` |
 
+### `lumoauth.jar`, `lumoauth.jarm`, `lumoauth.client_attestation`
+
+| Name | What it does |
+|---|---|
+| `create_request_object(params, *, key, client_id, audience, alg=None, kid=None, lifetime=300, now=None)` | Signs a JAR request object (`typ` `oauth-authz-req+jwt`) |
+| `REQUEST_OBJECT_TYP`, `REQUEST_OBJECT_ALGS`, `MAX_REQUEST_OBJECT_LIFETIME` | `oauth-authz-req+jwt`; RS256-RS512, PS256-PS512, ES256-ES512; 600 seconds |
+| `AuthorizationResponseVerifier(issuer=None, *, client_id, custom_domain=None, jwks=None, fetch=None, clock_skew=60)` | Verifies JARM responses of one organization for one client; `verify(response, *, expected_state=None, now=None)` returns `AuthorizationResponse` |
+| `verify_authorization_response(response, *, client_id, issuer=None, custom_domain=None, expected_state=None, jwks=None, fetch=None, clock_skew=60, now=None)` | The same for one response (also exported from `lumoauth`) |
+| `AuthorizationResponse` | Frozen dataclass: `code`, `state`, `iss`, `error`, `error_description`, `params`, `claims`, `ok` |
+| `ClientAttestation(attestation, instance_key, *, alg=None, client_id=None, lifetime=60)` | An attestation and the instance key; `pop(audience, *, challenge=None)` signs one proof, `headers(audience, *, challenge=None)` returns both headers; `client_id` is the attestation's `sub` (also exported from `lumoauth`) |
+| `ATTESTATION_HEADER`, `ATTESTATION_POP_HEADER`, `ATTESTATION_POP_TYP` | `OAuth-Client-Attestation`, `OAuth-Client-Attestation-PoP`, `oauth-client-attestation-pop+jwt` |
+
 ### Helpers
 
 | Name | What it does |
@@ -2195,8 +2632,9 @@ a query string.
 
 | Name | What it does |
 |---|---|
-| `lumo_auth_router(*, base_url=None, organization=None, client_id, client_secret=None, callback_path="/auth/callback", scope="openid profile email", post_login_redirect="/", post_logout_redirect="/", custom_domain=None, end_session_on_logout=True)` | Router with `/login`, `/callback` and `/logout`. Pass `base_url` and `organization`, or `custom_domain`. `/logout` ends the LumoAuth session too, unless `end_session_on_logout=False` |
-| `LumoAuthFastAPI(base_url=None, organization=None, client_id, client_secret=None, …, end_session_on_logout=True)` | The same options as `lumo_auth_router()`, as an object |
+| `lumo_auth_router(*, base_url=None, organization=None, client_id, client_secret=None, callback_path="/auth/callback", scope="openid profile email", post_login_redirect="/", post_logout_redirect="/", custom_domain=None, end_session_on_logout=True, use_par=False, response_mode=None, client_assertion=None, client_attestation=None, request_object_key=None, dpop=None)` | Router with `/login`, `/callback` and `/logout`. Pass `base_url` and `organization`, or `custom_domain`. `/logout` ends the LumoAuth session too, unless `end_session_on_logout=False`. `use_par=True` pushes the sign-in parameters first (RFC 9126). `response_mode="query.jwt"` asks for a signed response, which `/callback` verifies. The key options run a FAPI 2.0 sign-in |
+| `LumoAuthFastAPI(base_url=None, organization=None, client_id, client_secret=None, …, end_session_on_logout=True, use_par=False, response_mode=None, client_assertion=None, client_attestation=None, request_object_key=None, dpop=None)` | The same options as `lumo_auth_router()`, as an object; `Depends(lumo.access_token)` and `Depends(lumo.api_client)` |
+| `SessionApiClient` | From `Depends(lumo.api_client)`: `request(method, url, **kwargs)` with the user's token (DPoP proof per request, one `use_dpop_nonce` retry), `headers(method, url)`, `token_type` |
 | `lumo.router()` | Builds the router from the configuration |
 | `lumo.access_token(request)` | Dependency that returns the user's access token, refreshed when it expires in less than 60 seconds; answers 401 or 503 |
 | `lumo.end_session_url(*, id_token_hint=None, post_logout_redirect_uri=None, state=None)` | The end-session URL of the organization |
@@ -2275,6 +2713,75 @@ They are skipped when neither exists.
 ## Changelog
 
 ### Unreleased
+
+- The FastAPI router runs a FAPI 2.0 sign-in: `client_assertion` (a
+  `ClientAssertionSigner`) or `client_attestation`, `request_object_key`
+  (JAR, with `use_par=True`), `response_mode="query.jwt"` and `dpop` (DPoP
+  on PAR, the code exchange, the refresh and userinfo). The new dependency
+  `Depends(lumo.api_client)` returns a `SessionApiClient` that calls your
+  APIs with the user's token and a new DPoP proof per request. Unsafe
+  combinations are rejected when the router is created. The sign-out revokes
+  with the key. `client.auth.userinfo()` takes `dpop`, and `revoke()` takes
+  `client_assertion` and `client_attestation`.
+- A `use_dpop_nonce` retry signs a new client assertion and a new
+  attestation proof, on every call that retries: the agent's
+  `authenticate()` with a private key, `client_credentials()`,
+  `token_exchange()`, `exchange_code()`, `refresh_token()`,
+  `push_authorization_request()` and the polls. LumoAuth spends the `jti` of
+  the first attempt, so the earlier releases' retry with the same assertion
+  was refused with `401 invalid_client`. `agents.attest()` takes a function
+  that fetches a new OIDC token for each attempt.
+- New `client.auth.introspect()` (RFC 7662) returns `TokenIntrospection`; an
+  inactive token is a result, not an error. It authenticates the application
+  with a secret (HTTP Basic or form), a `private_key_jwt` assertion (a
+  `ClientAssertionSigner` signs a new one per request) or client attestation.
+  `LumoAuth(client_id=, client_secret=)` (also `LUMOAUTH_CLIENT_ID` /
+  `LUMOAUTH_CLIENT_SECRET`) are the defaults of these application calls.
+- New device sign-in (RFC 8628): `client.auth.device_authorization()` returns
+  `DeviceAuthorization`, and `poll_device_token()` polls with the server's
+  interval (+5 s on `slow_down`) until the tokens, `access_denied`
+  (`LumoAuthApprovalDeniedError`) or `expired_token` / the deadline
+  (`LumoAuthApprovalTimeoutError`).
+- New token vault calls for agents: `LumoAuthAgent.list_connections()` and
+  `get_connection_token(connection_id, *, user_id=None)` (also on
+  `client.agents`), returning `ConnectionToken`, whose access token is not in
+  the `repr` or the log.
+- New client attestation (`attest_jwt_client_auth`): `ClientAttestation`
+  signs a new proof (`typ` `oauth-client-attestation-pop+jwt`, `aud` = the
+  issuer, `jti`, `exp`, optional `challenge`) for each request, and every
+  call that authenticates an application takes `client_attestation=`;
+  `client.auth.client_attestation_headers()` returns the two headers.
+  `client_assertion=` also takes a `ClientAssertionSigner` or a function on
+  `client_credentials()` and `token_exchange()`.
+- New signed requests and responses: `client.auth.create_request_object()`
+  (JAR, RFC 9101; also `lumoauth.jar.create_request_object`) and
+  `client.auth.verify_authorization_response()` (JARM; also
+  `lumoauth.jarm.AuthorizationResponseVerifier` and
+  `verify_authorization_response`, exported from `lumoauth`) returning
+  `AuthorizationResponse`. The FastAPI router has `response_mode="query.jwt"`:
+  its callback then accepts only a verified `response`. `exchange_code()` and
+  `refresh_token()` take `client_assertion` and `client_attestation`.
+- New dynamic client registration: `client.auth.register_client()` returns
+  `ClientRegistration` (secrets kept out of its `repr`), and
+  `get_client_configuration()` reads it back with the registration access
+  token.
+- New CIBA for an application (poll mode): `client.auth.backchannel_authorize()`
+  returns `BackchannelAuthorization`, and `poll_backchannel_token()` polls
+  with the CIBA grant and the rules and errors of the device sign-in.
+- New pushed authorization requests (RFC 9126):
+  `client.auth.push_authorization_request()` returns
+  `PushedAuthorizationRequest`, and `authorization_url(request_uri=)` builds
+  the address with only `client_id` and `request_uri`. `authorization_url()`
+  now takes the configured `client_id` by default. The FastAPI router has
+  `use_par=True` (default off).
+- The body codes `invalid_client` (`LumoAuthAuthenticationError`),
+  `unauthorized_client` and `access_denied` (`LumoAuthPermissionDeniedError`)
+  and `budget_exceeded` (`LumoAuthBudgetExceededError`) choose the class
+  whatever the HTTP status is (sdk-contract `body_code_map`); `status_code`
+  keeps the status. LumoAuth answers `unauthorized_client` and
+  `access_denied` at the token endpoint with `400` (earlier `403`), and
+  `invalid_client` with `401`. Earlier releases raised `LumoAuthApiError` for
+  these `400` answers, and mapped `budget_exceeded` only on a `429`.
 
 - `DelegationChain` takes `app_client_id` and `app_client_secret`: the
   application that the person consents to. `get_consent_url()` then builds

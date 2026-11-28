@@ -55,6 +55,17 @@ ROUTES: Dict[str, Tuple[str, str]] = {
     # OpenID Connect end-session endpoint (RP-initiated logout). A browser
     # address: the SDK builds the URL and never sends a request to it.
     "oauth.logout": ("GET", _ORG + "/oauth/logout"),
+    # RFC 8628 device authorization grant (the device then polls oauth.token).
+    "oauth.deviceAuthorization": ("POST", _ORG + "/oauth/device_authorization"),
+    # RFC 9126 pushed authorization requests.
+    "oauth.par": ("POST", _ORG + "/oauth/par"),
+    # OpenID CIBA, poll mode (the application then polls oauth.token).
+    "oauth.backchannelAuthorize": ("POST", _ORG + "/oauth/bc-authorize"),
+    # RFC 7662 token introspection.
+    "oauth.introspect": ("POST", _ORG + "/oauth/introspect"),
+    # RFC 7591 dynamic client registration and the RFC 7592 read.
+    "oauth.registerClient": ("POST", _ORG + "/connect/register"),
+    "oauth.getClientConfiguration": ("GET", _ORG + "/connect/register/{client_id}"),
     # ── Agent identity ────────────────────────────────────────────────
     "agents.ask": ("POST", _ORG + "/agents/ask"),
     "agents.me": ("GET", _ORG + "/agents/me"),
@@ -63,6 +74,10 @@ ROUTES: Dict[str, Tuple[str, str]] = {
     # Workload attestation: no credential, the workload's OIDC token is the proof.
     "agents.attest": ("POST", _ORG + "/agents/{agent_id}/attest"),
     "agents.authorize_mcp_tool": ("POST", _ORG + "/agents/me/mcp/authorize"),
+    # Token vault: the agent's own token; the answer of the second holds a
+    # third-party access token (never logged).
+    "agents.listConnections": ("GET", _ORG + "/agents/me/connections"),
+    "agents.getConnectionToken": ("POST", _ORG + "/agents/me/connections/{connection_id}/token"),
     # ── MCP per-tool checks (the MCP server's own token) ──────────────
     "mcp.authorize_tool": (
         "POST",

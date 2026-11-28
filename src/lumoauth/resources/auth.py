@@ -1,21 +1,233 @@
-"""OAuth 2.1 flows — authorization URL, code exchange, refresh, revoke, userinfo."""
+"""OAuth 2.1 flows — authorization URL, code exchange, refresh, revoke, userinfo,
+introspection, device and CIBA grants, pushed and signed authorization
+requests, signed authorization responses and dynamic client registration."""
 
 from __future__ import annotations
 
 import base64
 import logging
-from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional
+import time
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 from urllib.parse import urlencode
 
 from lumoauth._http import HttpClient
-from lumoauth.errors import LumoAuthValidationError
+from lumoauth.errors import (
+    LumoAuthApiError,
+    LumoAuthApprovalDeniedError,
+    LumoAuthApprovalTimeoutError,
+    LumoAuthConfigError,
+    LumoAuthValidationError,
+)
 
 if TYPE_CHECKING:  # pragma: no cover
+    import threading
+
+    from lumoauth.jarm import AuthorizationResponse
+
+    from lumoauth.client_assertion import ClientAssertionSigner
     from lumoauth.dpop import DpopProofSigner
 
 logger = logging.getLogger("lumoauth.auth")
 
-__all__ = ["AuthResource"]
+__all__ = ["AuthResource", "BackchannelAuthorization", "ClientRegistration", "DeviceAuthorization", "PushedAuthorizationRequest", "TokenIntrospection"]
+
+DEVICE_CODE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
+CIBA_GRANT = "urn:openid:params:grant-type:ciba"
+#: Seconds between polls when the server names no interval (RFC 8628 §3.5).
+DEFAULT_POLL_INTERVAL = 5
+#: Seconds added to the interval for each ``slow_down`` answer (RFC 8628 §3.5).
+SLOW_DOWN_STEP = 5
+
+#: What ``client_assertion=`` takes: a signed JWT (used once), a
+#: :class:`~lumoauth.ClientAssertionSigner` (a new assertion per request, ``aud``
+#: = the issuer), or a function without arguments that returns a new one.
+ClientAssertion = Union[str, "ClientAssertionSigner", Callable[[], str]]
+
+
+# ── Typed results ────────────────────────────────────────────────────
+
+
+def _int_or_none(value: Any) -> Optional[int]:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _str_or_none(value: Any) -> Optional[str]:
+    return value if isinstance(value, str) and value else None
+
+
+def _form_params(params: Mapping[str, Any]) -> Dict[str, Any]:
+    """Authorization parameters as form members: a scope list joined, ``None`` dropped.
+
+    A list value other than ``scope`` (several ``resource`` values) is kept
+    as a list, which is sent as repeated members.
+    """
+    if not isinstance(params, Mapping):
+        raise LumoAuthValidationError("the authorization parameters must be a mapping")
+    body: Dict[str, Any] = {}
+    for key, value in params.items():
+        if value is None:
+            continue
+        if key == "scope" and not isinstance(value, str):
+            joined = _scope_value(value)
+            if joined:
+                body[key] = joined
+        elif isinstance(value, (list, tuple)):
+            body[str(key)] = [str(v) for v in value]
+        elif isinstance(value, bool):
+            body[str(key)] = "true" if value else "false"
+        else:
+            body[str(key)] = str(value)
+    return body
+
+
+def _scope_value(scope: Union[str, Sequence[str], None]) -> Optional[str]:
+    """A scope given as a string or a list, as one space-separated value."""
+    if scope is None:
+        return None
+    values = scope.split() if isinstance(scope, str) else [str(s) for s in scope if s]
+    return " ".join(values) or None
+
+
+@dataclass(frozen=True)
+class DeviceAuthorization:
+    """The answer of :meth:`AuthResource.device_authorization` (RFC 8628 §3.2).
+
+    Show ``user_code`` and ``verification_uri`` (or a QR code of
+    ``verification_uri_complete``) to the user, then pass this object to
+    :meth:`AuthResource.poll_device_token`. ``device_code`` is the polling
+    credential: it is left out of the ``repr``.
+    """
+
+    device_code: str = field(repr=False)
+    user_code: str
+    verification_uri: str
+    verification_uri_complete: Optional[str]
+    expires_in: Optional[int]
+    interval: Optional[int]
+    raw: Dict[str, Any] = field(default_factory=dict, repr=False)
+
+
+@dataclass(frozen=True)
+class BackchannelAuthorization:
+    """The answer of :meth:`AuthResource.backchannel_authorize` (CIBA Core §7.3).
+
+    Pass it to :meth:`AuthResource.poll_backchannel_token`. ``auth_req_id``
+    is the polling credential: it is left out of the ``repr``.
+    """
+
+    auth_req_id: str = field(repr=False)
+    expires_in: Optional[int] = None
+    interval: Optional[int] = None
+    raw: Dict[str, Any] = field(default_factory=dict, repr=False)
+
+
+@dataclass(frozen=True)
+class PushedAuthorizationRequest:
+    """The answer of :meth:`AuthResource.push_authorization_request` (RFC 9126 §2.2).
+
+    Pass ``request_uri`` to :meth:`AuthResource.authorization_url`. It works
+    once, for ``expires_in`` seconds.
+    """
+
+    request_uri: str
+    expires_in: Optional[int]
+    raw: Dict[str, Any] = field(default_factory=dict, repr=False)
+
+
+@dataclass(frozen=True)
+class ClientRegistration:
+    """The answer of :meth:`AuthResource.register_client` (RFC 7591 §3.2).
+
+    ``client_secret`` (confidential clients) and ``registration_access_token``
+    are shown once: store them in a secret store. Both are left out of the
+    ``repr``, so that printing or logging the result shows neither.
+    ``metadata`` is the whole answer.
+    """
+
+    client_id: str
+    client_secret: Optional[str] = field(default=None, repr=False)
+    registration_access_token: Optional[str] = field(default=None, repr=False)
+    registration_client_uri: Optional[str] = None
+    client_secret_expires_at: Optional[int] = None
+    client_id_issued_at: Optional[int] = None
+    metadata: Dict[str, Any] = field(default_factory=dict, repr=False)
+
+    @classmethod
+    def from_answer(cls, answer: Mapping[str, Any]) -> "ClientRegistration":
+        client_id = answer.get("client_id")
+        if not isinstance(client_id, str) or not client_id:
+            raise LumoAuthValidationError("unexpected registration response: no client_id")
+        return cls(
+            client_id=client_id,
+            client_secret=_str_or_none(answer.get("client_secret")),
+            registration_access_token=_str_or_none(answer.get("registration_access_token")),
+            registration_client_uri=_str_or_none(answer.get("registration_client_uri")),
+            client_secret_expires_at=_int_or_none(answer.get("client_secret_expires_at")),
+            client_id_issued_at=_int_or_none(answer.get("client_id_issued_at")),
+            metadata=dict(answer),
+        )
+
+
+@dataclass(frozen=True)
+class TokenIntrospection:
+    """The RFC 7662 answer of :meth:`AuthResource.introspect`.
+
+    ``active`` is ``False`` for a token that is expired, revoked, unknown or
+    not for the client that asks; the other members are then ``None``. Only
+    the client that the token was issued to, or a resource named in its
+    ``aud``, gets ``active: True``. ``raw`` is the whole answer.
+    """
+
+    active: bool
+    scope: Optional[str] = None
+    client_id: Optional[str] = None
+    sub: Optional[str] = None
+    username: Optional[str] = None
+    token_type: Optional[str] = None
+    exp: Optional[int] = None
+    iat: Optional[int] = None
+    nbf: Optional[int] = None
+    iss: Optional[str] = None
+    aud: Union[str, List[str], None] = None
+    jti: Optional[str] = None
+    act: Optional[Dict[str, Any]] = None
+    raw: Dict[str, Any] = field(default_factory=dict, repr=False)
+
+    @property
+    def scopes(self) -> List[str]:
+        """The granted scope values as a list."""
+        return self.scope.split() if self.scope else []
+
+    @property
+    def audiences(self) -> Tuple[str, ...]:
+        """``aud`` as a tuple (one value or several)."""
+        if isinstance(self.aud, str):
+            return (self.aud,)
+        if isinstance(self.aud, list):
+            return tuple(a for a in self.aud if isinstance(a, str))
+        return ()
+
+    @classmethod
+    def from_answer(cls, answer: Mapping[str, Any]) -> "TokenIntrospection":
+        aud = answer.get("aud")
+        act = answer.get("act")
+        return cls(
+            active=answer.get("active") is True,
+            scope=_str_or_none(answer.get("scope")),
+            client_id=_str_or_none(answer.get("client_id")),
+            sub=_str_or_none(answer.get("sub")),
+            username=_str_or_none(answer.get("username")),
+            token_type=_str_or_none(answer.get("token_type")),
+            exp=_int_or_none(answer.get("exp")),
+            iat=_int_or_none(answer.get("iat")),
+            nbf=_int_or_none(answer.get("nbf")),
+            iss=_str_or_none(answer.get("iss")),
+            aud=aud if isinstance(aud, (str, list)) else None,
+            jti=_str_or_none(answer.get("jti")),
+            act=act if isinstance(act, dict) else None,
+            raw=dict(answer),
+        )
 
 # RFC 8693 constants
 TOKEN_EXCHANGE_GRANT = "urn:ietf:params:oauth:grant-type:token-exchange"
@@ -37,18 +249,37 @@ REFRESH_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:refresh_token"
 
 
 class AuthResource:
-    """OAuth 2.1 endpoints (org-scoped): authorize, token, userinfo, revoke, end session."""
+    """OAuth 2.1 endpoints (org-scoped): authorize, token, userinfo, revoke, end session.
 
-    def __init__(self, http: HttpClient) -> None:
+    ``client_id`` and ``client_secret`` are the defaults of the calls that
+    authenticate an application: introspection, the device and CIBA grants
+    and pushed authorization requests. A call that names its own
+    ``client_id`` uses only the credentials that it is given.
+    """
+
+    def __init__(
+        self,
+        http: HttpClient,
+        *,
+        client_id: Optional[str] = None,
+        client_secret: Optional[str] = None,
+    ) -> None:
         self._http = http
+        self._client_id = client_id or None
+        self._client_secret = client_secret or None
+        # One JARM verifier (and key cache) per client ID.
+        self._jarm_verifiers: Dict[str, Any] = {}
+
+    def __repr__(self) -> str:  # never shows the secret
+        return f"AuthResource(client_id={self._client_id!r})"
 
     # ── Authorization URL ─────────────────────────────────────────────
 
     def authorization_url(
         self,
         *,
-        client_id: str,
-        redirect_uri: str,
+        client_id: Optional[str] = None,
+        redirect_uri: Optional[str] = None,
         scope: str = "openid profile email",
         state: Optional[str] = None,
         response_type: str = "code",
@@ -57,12 +288,29 @@ class AuthResource:
         prompt: Optional[str] = None,
         access_type: Optional[str] = None,
         extra: Optional[Mapping[str, str]] = None,
+        request_uri: Optional[str] = None,
     ) -> str:
-        """Build the URL to redirect a user to for the authorization-code flow."""
+        """Build the URL to redirect a user to for the authorization-code flow.
+
+        With ``request_uri`` (the answer of :meth:`push_authorization_request`)
+        the URL carries only ``client_id`` and ``request_uri`` (RFC 9126 §4):
+        every other parameter was pushed, and the other arguments are not
+        used. ``client_id`` defaults to the configured client ID.
+
+        This method sends no request.
+        """
         _, path = self._http._fill_route("oauth.authorize", None)
+        cid = client_id or self._client_id
+        if not cid:
+            raise LumoAuthConfigError("authorization_url() needs the client_id")
+        if request_uri:
+            query = urlencode({"client_id": cid, "request_uri": request_uri})
+            return f"{self._http.base_url}{path}?{query}"
+        if not redirect_uri:
+            raise LumoAuthValidationError("authorization_url() needs the redirect_uri (or a request_uri)")
         params: Dict[str, str] = {
             "response_type": response_type,
-            "client_id": client_id,
+            "client_id": cid,
             "redirect_uri": redirect_uri,
             "scope": scope,
         }
@@ -78,6 +326,71 @@ class AuthResource:
         if extra:
             params.update(extra)
         return f"{self._http.base_url}{path}?{urlencode(params)}"
+
+    # ── Pushed authorization requests (RFC 9126) ──────────────────────
+
+    def push_authorization_request(
+        self,
+        params: Mapping[str, Any],
+        *,
+        client_id: Optional[str] = None,
+        client_secret: Optional[str] = None,
+        client_assertion: Optional[ClientAssertion] = None,
+        client_attestation: Optional[Any] = None,
+        client_auth_method: str = "client_secret_basic",
+        dpop: Optional["DpopProofSigner"] = None,
+    ) -> PushedAuthorizationRequest:
+        """Send the parameters of an authorization request to LumoAuth first (RFC 9126).
+
+        *params* are the usual authorization parameters (``redirect_uri``,
+        ``scope``, ``state``, ``code_challenge``, ``response_mode``, ...), or
+        a signed request object as ``request`` (see
+        :meth:`create_request_object`). ``response_type`` defaults to
+        ``code`` when there is no ``request``; ``scope`` may be a list. The
+        application authenticates as at the token endpoint, and its
+        ``client_id`` is sent in the body too. ``dpop`` binds the
+        authorization code to that key.
+
+        Then redirect the browser to
+        ``authorization_url(request_uri=pushed.request_uri)``, which carries
+        only ``client_id`` and ``request_uri``. An application with "Require
+        PAR" on, and every FAPI 2.0 application, must sign in this way.
+
+        Raises:
+            LumoAuthValidationError: *params* name another ``client_id`` or
+                carry ``request_uri``.
+            LumoAuthAuthenticationError: ``invalid_client``.
+            LumoAuthApiError: ``invalid_request``, ``invalid_target``,
+                ``invalid_request_object``, ...
+        """
+        body = _form_params(params)
+        if "request_uri" in body:
+            raise LumoAuthValidationError("request_uri is not allowed in a pushed authorization request")
+        build = self._client_auth(
+            client_id=client_id,
+            client_secret=client_secret,
+            client_assertion=client_assertion,
+            client_attestation=client_attestation,
+            method=client_auth_method,
+        )
+        cid = build.client_id  # type: ignore[attr-defined]
+        if body.get("client_id") not in (None, cid):
+            raise LumoAuthValidationError(
+                f"params name client_id {body['client_id']!r}, but the request is made as {cid!r}"
+            )
+        if "request" not in body:
+            body.setdefault("response_type", "code")
+        if cid:
+            body["client_id"] = cid
+        # A new assertion / attestation proof for each attempt (a use_dpop_nonce retry included).
+        answer = self._http.call("oauth.par", auth=False, dpop=dpop, prepare=_per_attempt(body, build))
+        if not isinstance(answer, dict) or not isinstance(answer.get("request_uri"), str) or not answer["request_uri"]:
+            raise LumoAuthValidationError("unexpected pushed authorization response: no request_uri")
+        return PushedAuthorizationRequest(
+            request_uri=answer["request_uri"],
+            expires_in=_int_or_none(answer.get("expires_in")),
+            raw=dict(answer),
+        )
 
     def end_session_url(
         self,
@@ -120,11 +433,17 @@ class AuthResource:
         client_secret: Optional[str] = None,
         code_verifier: Optional[str] = None,
         dpop: Optional["DpopProofSigner"] = None,
+        client_assertion: Optional[ClientAssertion] = None,
+        client_attestation: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """Exchange an authorization code for tokens.
 
         ``dpop`` signs the request with a DPoP proof (RFC 9449), so the
         issued token is bound to that key and ``token_type`` is ``DPoP``.
+        ``client_secret`` is sent in the form body. A client that signs in
+        without a secret passes ``client_assertion`` (``private_key_jwt``: a
+        JWT, a ``ClientAssertionSigner`` or a function) or
+        ``client_attestation`` instead; one method only.
         """
         data: Dict[str, str] = {
             "grant_type": "authorization_code",
@@ -132,11 +451,10 @@ class AuthResource:
             "redirect_uri": redirect_uri,
             "client_id": client_id,
         }
-        if client_secret:
-            data["client_secret"] = client_secret
+        apply = self._key_based_auth(data, client_id, client_secret, client_assertion, client_attestation)
         if code_verifier:
             data["code_verifier"] = code_verifier
-        return self._token_request(data, dpop=dpop)
+        return self._token_request(data, dpop=dpop, apply=apply)
 
     def refresh_token(
         self,
@@ -146,18 +464,22 @@ class AuthResource:
         client_secret: Optional[str] = None,
         scopes: Optional[List[str]] = None,
         dpop: Optional["DpopProofSigner"] = None,
+        client_assertion: Optional[ClientAssertion] = None,
+        client_attestation: Optional[Any] = None,
     ) -> Dict[str, Any]:
-        """Refresh an access token. ``dpop`` binds the new token to that key."""
+        """Refresh an access token. ``dpop`` binds the new token to that key.
+
+        Client authentication as for :meth:`exchange_code`.
+        """
         data: Dict[str, str] = {
             "grant_type": "refresh_token",
             "refresh_token": refresh_token,
             "client_id": client_id,
         }
-        if client_secret:
-            data["client_secret"] = client_secret
+        apply = self._key_based_auth(data, client_id, client_secret, client_assertion, client_attestation)
         if scopes:
             data["scope"] = " ".join(scopes)
-        return self._token_request(data, dpop=dpop)
+        return self._token_request(data, dpop=dpop, apply=apply)
 
     def client_credentials(
         self,
@@ -166,15 +488,18 @@ class AuthResource:
         scopes: Optional[List[str]] = None,
         dpop: Optional["DpopProofSigner"] = None,
         *,
-        client_assertion: Optional[str] = None,
+        client_assertion: Optional[ClientAssertion] = None,
         resource: Optional[str] = None,
+        client_attestation: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """OAuth 2.0 client-credentials grant (machine-to-machine).
 
-        Authenticate with either ``client_secret`` or ``client_assertion``
-        (``private_key_jwt``, RFC 7523: a JWT from
-        :meth:`lumoauth.ClientAssertionSigner.create`), never both: the server
-        accepts one method per request.
+        Authenticate with exactly one of ``client_secret`` (sent in the form
+        body), ``client_assertion`` (``private_key_jwt``, RFC 7523: a JWT from
+        :meth:`lumoauth.ClientAssertionSigner.create`, the signer itself, or
+        a function) and ``client_attestation`` (a
+        :class:`~lumoauth.ClientAttestation`, or the two headers that it
+        made): the server accepts one method per request.
 
         ``resource`` (RFC 8707) is the absolute URL of the API that the token
         is for, such as ``"https://api.example.com"``. It becomes the token's
@@ -187,27 +512,20 @@ class AuthResource:
         proof, so the token is sender-constrained and ``token_type`` is
         ``DPoP``. A ``use_dpop_nonce`` answer is retried once.
         """
-        if bool(client_secret) == bool(client_assertion):
+        if sum(1 for v in (client_secret, client_assertion, client_attestation) if v) != 1:
             raise LumoAuthValidationError(
-                "pass exactly one of client_secret and client_assertion to client_credentials()"
+                "pass exactly one of client_secret, client_assertion and client_attestation to client_credentials()"
             )
         data: Dict[str, str] = {
             "grant_type": "client_credentials",
             "client_id": client_id,
         }
-        if client_assertion:
-            # Lazy import keeps `import lumoauth` free of the cryptography extra.
-            from lumoauth.client_assertion import CLIENT_ASSERTION_TYPE
-
-            data["client_assertion_type"] = CLIENT_ASSERTION_TYPE
-            data["client_assertion"] = client_assertion
-        else:
-            data["client_secret"] = str(client_secret)
+        apply = self._key_based_auth(data, client_id, client_secret, client_assertion, client_attestation)
         if scopes:
             data["scope"] = " ".join(scopes)
         if resource:
             data["resource"] = resource
-        return self._token_request(data, dpop=dpop)
+        return self._token_request(data, dpop=dpop, apply=apply)
 
     def token_exchange(
         self,
@@ -222,8 +540,9 @@ class AuthResource:
         dpop: Optional["DpopProofSigner"] = None,
         client_id: Optional[str] = None,
         client_secret: Optional[str] = None,
-        client_assertion: Optional[str] = None,
+        client_assertion: Optional[ClientAssertion] = None,
         client_auth_method: str = "client_secret_basic",
+        client_attestation: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """RFC 8693 token exchange (delegation, MCP audience scoping).
 
@@ -234,8 +553,8 @@ class AuthResource:
         HTTP Basic by default; ``client_auth_method="client_secret_post"``
         sends it in the form body), or with ``client_assertion``
         (``private_key_jwt``, RFC 7523: a JWT from
-        :meth:`lumoauth.ClientAssertionSigner.create`). Pass one of the two,
-        never both.
+        :meth:`lumoauth.ClientAssertionSigner.create`, or the signer itself),
+        or with ``client_attestation``. Pass one method, never two.
 
         ``subject_token_type`` / ``actor_token_type`` declare what kind of token
         is being exchanged (``ACCESS_TOKEN_TYPE``, ``JWT_TOKEN_TYPE``,
@@ -264,14 +583,27 @@ class AuthResource:
             data["resource"] = resource
         if scopes:
             data["scope"] = " ".join(scopes)
-        headers = _client_authentication(
-            data,
-            client_id=client_id,
+        _check_client_authentication(
+            client_id=client_id or getattr(client_attestation, "client_id", None),
             client_secret=client_secret,
             client_assertion=client_assertion,
+            client_attestation=client_attestation,
             method=client_auth_method,
         )
-        return self._token_request(data, dpop=dpop, headers=headers)
+        audience = self._http.issuer if (client_assertion or client_attestation) else None
+
+        def apply(form: Dict[str, str]) -> Optional[Dict[str, str]]:
+            return _client_authentication(
+                form,
+                client_id=client_id,
+                client_secret=client_secret,
+                client_assertion=client_assertion,
+                client_attestation=client_attestation,
+                method=client_auth_method,
+                audience=audience,
+            )
+
+        return self._token_request(data, dpop=dpop, apply=apply)
 
     def revoke(
         self,
@@ -280,28 +612,528 @@ class AuthResource:
         token_type_hint: Optional[str] = None,
         client_id: Optional[str] = None,
         client_secret: Optional[str] = None,
+        client_assertion: Optional[ClientAssertion] = None,
+        client_attestation: Optional[Any] = None,
     ) -> Any:
-        """Revoke an access or refresh token."""
+        """Revoke an access or refresh token.
+
+        ``client_secret`` is sent in the form body. A client without a
+        secret passes ``client_assertion`` (``private_key_jwt``) or
+        ``client_attestation`` instead, as at the token endpoint.
+        """
         data: Dict[str, str] = {"token": token}
         if token_type_hint:
             data["token_type_hint"] = token_type_hint
-        if client_id:
-            data["client_id"] = client_id
-        if client_secret:
-            data["client_secret"] = client_secret
-        return self._http.call("oauth.revoke", data=data, auth=False)
+        if client_assertion is None and client_attestation is None:
+            if client_id:
+                data["client_id"] = client_id
+            if client_secret:
+                data["client_secret"] = client_secret
+            return self._http.call("oauth.revoke", data=data, auth=False)
+        apply = self._key_based_auth(data, client_id or "", client_secret, client_assertion, client_attestation)
+        return self._http.call("oauth.revoke", auth=False, prepare=_per_attempt(data, apply))
+
+    # ── Introspection (RFC 7662) ──────────────────────────────────────
+
+    def introspect(
+        self,
+        token: str,
+        *,
+        token_type_hint: Optional[str] = None,
+        client_id: Optional[str] = None,
+        client_secret: Optional[str] = None,
+        client_assertion: Optional[ClientAssertion] = None,
+        client_attestation: Optional[Any] = None,
+        client_auth_method: str = "client_secret_basic",
+    ) -> TokenIntrospection:
+        """Ask LumoAuth whether *token* is active, and what it carries.
+
+        The calling application authenticates as at the token endpoint (see
+        "Client authentication" in the README): ``client_secret`` (HTTP Basic
+        by default, ``client_auth_method="client_secret_post"`` for the form
+        body), ``client_assertion`` (``private_key_jwt``) or
+        ``client_attestation``. Without arguments the client's configured
+        ``client_id`` and ``client_secret`` are used. An agent introspects
+        with its own ID and secret the same way.
+
+        ``{"active": false}`` is a normal answer, not an error: the token is
+        expired, revoked, unknown, or not for this client. Only the client
+        that the token was issued to, or a resource named in its ``aud``, gets
+        ``active: True``.
+
+        Raises:
+            LumoAuthValidationError: *token* is empty, the arguments combine
+                two methods, or the answer has no ``active`` member.
+            LumoAuthConfigError: No client ID is given or configured.
+            LumoAuthAuthenticationError: ``invalid_client`` (400 or 401).
+        """
+        if not isinstance(token, str) or not token:
+            raise LumoAuthValidationError("introspect() needs the token to look up")
+        build = self._client_auth(
+            client_id=client_id,
+            client_secret=client_secret,
+            client_assertion=client_assertion,
+            client_attestation=client_attestation,
+            method=client_auth_method,
+        )
+        data: Dict[str, str] = {"token": token}
+        if token_type_hint:
+            data["token_type_hint"] = token_type_hint
+        answer = self._http.call("oauth.introspect", auth=False, prepare=_per_attempt(data, build))
+        if not isinstance(answer, dict) or not isinstance(answer.get("active"), bool):
+            raise LumoAuthValidationError("unexpected introspection response: no 'active' member")
+        return TokenIntrospection.from_answer(answer)
+
+    # ── Device authorization grant (RFC 8628) ─────────────────────────
+
+    def device_authorization(
+        self,
+        *,
+        client_id: Optional[str] = None,
+        scope: Union[str, Sequence[str], None] = None,
+        resource: Optional[str] = None,
+        client_secret: Optional[str] = None,
+        client_assertion: Optional[ClientAssertion] = None,
+        client_attestation: Optional[Any] = None,
+        client_auth_method: str = "client_secret_basic",
+    ) -> DeviceAuthorization:
+        """Start a device sign-in (RFC 8628): a CLI, a TV, an agent on a host without a browser.
+
+        A public client sends only ``client_id``; a confidential client
+        authenticates as at the token endpoint. ``scope`` is a string or a
+        list; without it LumoAuth grants ``openid profile email`` (what the
+        client may have of them). ``resource`` (RFC 8707) names the API that
+        the token is for.
+
+        Show ``user_code`` and ``verification_uri`` to the user, then call
+        :meth:`poll_device_token` with the result.
+
+        Raises:
+            LumoAuthAuthenticationError: ``invalid_client``.
+            LumoAuthApiError: ``unauthorized_client`` (the client may not use
+                the device grant), ``invalid_scope``, ...
+        """
+        build = self._client_auth(
+            client_id=client_id,
+            client_secret=client_secret,
+            client_assertion=client_assertion,
+            client_attestation=client_attestation,
+            method=client_auth_method,
+        )
+        data: Dict[str, str] = {}
+        scope_value = _scope_value(scope)
+        if scope_value:
+            data["scope"] = scope_value
+        if resource:
+            data["resource"] = resource
+        answer = self._http.call("oauth.deviceAuthorization", auth=False, prepare=_per_attempt(data, build))
+        if not isinstance(answer, dict) or not all(
+            isinstance(answer.get(k), str) and answer.get(k) for k in ("device_code", "user_code", "verification_uri")
+        ):
+            raise LumoAuthValidationError(
+                "unexpected device authorization response: no device_code, user_code or verification_uri"
+            )
+        return DeviceAuthorization(
+            device_code=answer["device_code"],
+            user_code=answer["user_code"],
+            verification_uri=answer["verification_uri"],
+            verification_uri_complete=_str_or_none(answer.get("verification_uri_complete")),
+            expires_in=_int_or_none(answer.get("expires_in")),
+            interval=_int_or_none(answer.get("interval")),
+            raw=dict(answer),
+        )
+
+    def poll_device_token(
+        self,
+        device_code: Union[str, DeviceAuthorization],
+        *,
+        interval: Optional[float] = None,
+        expires_in: Optional[float] = None,
+        client_id: Optional[str] = None,
+        client_secret: Optional[str] = None,
+        client_assertion: Optional[ClientAssertion] = None,
+        client_attestation: Optional[Any] = None,
+        client_auth_method: str = "client_secret_basic",
+        dpop: Optional["DpopProofSigner"] = None,
+        cancel: Optional["threading.Event"] = None,
+        sleep: Optional[Callable[[float], None]] = None,
+        clock: Optional[Callable[[], float]] = None,
+    ) -> Dict[str, Any]:
+        """Poll the token endpoint until the user approved the device sign-in.
+
+        Pass the :class:`DeviceAuthorization` of :meth:`device_authorization`
+        (its ``interval`` and ``expires_in`` are then used), or the device
+        code with ``interval`` and ``expires_in``. The SDK waits ``interval``
+        seconds (5 when none is known) before each request, adds 5 seconds
+        for each ``slow_down`` answer, keeps polling on
+        ``authorization_pending``, and makes no request after the deadline.
+        Authenticate as for :meth:`device_authorization`; for
+        ``private_key_jwt`` pass a ``ClientAssertionSigner`` or a function,
+        because each poll needs a new assertion.
+
+        ``cancel`` (a :class:`threading.Event`) stops the wait when it is set.
+        ``sleep`` and ``clock`` replace ``time.sleep`` and ``time.monotonic``
+        (tests). ``dpop`` binds the issued token to that key.
+
+        Returns:
+            The token response (``access_token``, ``token_type``, ...).
+
+        Raises:
+            LumoAuthApprovalDeniedError: The user denied (``access_denied``).
+            LumoAuthApprovalTimeoutError: ``expired_token``, the deadline
+                passed, or ``cancel`` was set.
+            LumoAuthApiError: Any other answer, such as ``invalid_grant``.
+        """
+        code = device_code.device_code if isinstance(device_code, DeviceAuthorization) else device_code
+        if not isinstance(code, str) or not code:
+            raise LumoAuthValidationError("poll_device_token() needs the device code")
+        if isinstance(device_code, DeviceAuthorization):
+            interval = device_code.interval if interval is None else interval
+            expires_in = device_code.expires_in if expires_in is None else expires_in
+        build = self._client_auth(
+            client_id=client_id,
+            client_secret=client_secret,
+            client_assertion=client_assertion,
+            client_attestation=client_attestation,
+            method=client_auth_method,
+            repeated=True,
+        )
+        return self._poll_token(
+            {"grant_type": DEVICE_CODE_GRANT, "device_code": code},
+            build,
+            interval=interval,
+            expires_in=expires_in,
+            dpop=dpop,
+            cancel=cancel,
+            sleep=sleep,
+            clock=clock,
+            what="device sign-in",
+        )
+
+    # ── CIBA for an application (poll mode) ───────────────────────────
+
+    def backchannel_authorize(
+        self,
+        *,
+        login_hint: Optional[str] = None,
+        id_token_hint: Optional[str] = None,
+        login_hint_token: Optional[str] = None,
+        scope: Union[str, Sequence[str]] = "openid",
+        binding_message: Optional[str] = None,
+        requested_expiry: Optional[int] = None,
+        acr_values: Optional[str] = None,
+        client_id: Optional[str] = None,
+        client_secret: Optional[str] = None,
+        client_assertion: Optional[ClientAssertion] = None,
+        client_attestation: Optional[Any] = None,
+        client_auth_method: str = "client_secret_basic",
+    ) -> BackchannelAuthorization:
+        """Ask a user to approve a sign-in on their own device (OpenID CIBA, poll mode).
+
+        Name the user with exactly one hint: ``login_hint`` (an e-mail
+        address or user ID), ``id_token_hint`` or ``login_hint_token``.
+        LumoAuth reaches the user by push, or by an e-mail that links to the
+        organization's sign-in requests page. ``binding_message`` is shown to
+        the user, so that they can match it with your screen.
+        ``requested_expiry`` asks for a shorter or longer lifetime in seconds.
+
+        The application must be confidential and have CIBA turned on. It
+        authenticates as at the token endpoint. Then call
+        :meth:`poll_backchannel_token` with the result. LumoAuth does not say
+        whether the hint named a known user: an unknown one gets an answer of
+        the same shape, which later expires.
+
+        Raises:
+            LumoAuthValidationError: Not exactly one hint, an empty scope or
+                a ``requested_expiry`` that is not a positive whole number.
+            LumoAuthAuthenticationError: ``invalid_client``.
+            LumoAuthApiError: ``unauthorized_client`` (CIBA is off for the
+                client or the plan), ``invalid_scope``, ...
+        """
+        hints = {
+            k: v
+            for k, v in (("login_hint", login_hint), ("id_token_hint", id_token_hint), ("login_hint_token", login_hint_token))
+            if v
+        }
+        if len(hints) != 1:
+            raise LumoAuthValidationError(
+                "backchannel_authorize() needs exactly one of login_hint, id_token_hint and login_hint_token"
+            )
+        scope_value = _scope_value(scope)
+        if not scope_value:
+            raise LumoAuthValidationError("backchannel_authorize() needs a scope, such as 'openid'")
+        if requested_expiry is not None and (
+            isinstance(requested_expiry, bool) or not isinstance(requested_expiry, int) or requested_expiry <= 0
+        ):
+            raise LumoAuthValidationError("requested_expiry must be a positive whole number of seconds")
+        build = self._client_auth(
+            client_id=client_id,
+            client_secret=client_secret,
+            client_assertion=client_assertion,
+            client_attestation=client_attestation,
+            method=client_auth_method,
+        )
+        data: Dict[str, str] = {"scope": scope_value, **hints}
+        if binding_message:
+            data["binding_message"] = binding_message
+        if requested_expiry is not None:
+            data["requested_expiry"] = str(requested_expiry)
+        if acr_values:
+            data["acr_values"] = acr_values
+        answer = self._http.call("oauth.backchannelAuthorize", auth=False, prepare=_per_attempt(data, build))
+        if not isinstance(answer, dict) or not isinstance(answer.get("auth_req_id"), str) or not answer["auth_req_id"]:
+            raise LumoAuthValidationError("unexpected backchannel authentication response: no auth_req_id")
+        return BackchannelAuthorization(
+            auth_req_id=answer["auth_req_id"],
+            expires_in=_int_or_none(answer.get("expires_in")),
+            interval=_int_or_none(answer.get("interval")),
+            raw=dict(answer),
+        )
+
+    def poll_backchannel_token(
+        self,
+        auth_req_id: Union[str, BackchannelAuthorization],
+        *,
+        interval: Optional[float] = None,
+        expires_in: Optional[float] = None,
+        client_id: Optional[str] = None,
+        client_secret: Optional[str] = None,
+        client_assertion: Optional[ClientAssertion] = None,
+        client_attestation: Optional[Any] = None,
+        client_auth_method: str = "client_secret_basic",
+        dpop: Optional["DpopProofSigner"] = None,
+        cancel: Optional["threading.Event"] = None,
+        sleep: Optional[Callable[[float], None]] = None,
+        clock: Optional[Callable[[], float]] = None,
+    ) -> Dict[str, Any]:
+        """Poll the token endpoint until the user answered a CIBA request.
+
+        The grant is ``urn:openid:params:grant-type:ciba``, and the rules,
+        arguments and errors are those of :meth:`poll_device_token`: wait the
+        interval (5 seconds when none is known), +5 seconds for each
+        ``slow_down``, ``access_denied`` raises
+        :class:`~lumoauth.LumoAuthApprovalDeniedError`, ``expired_token`` or
+        the deadline :class:`~lumoauth.LumoAuthApprovalTimeoutError`.
+        Authenticate as the client that started the request.
+        """
+        request_id = auth_req_id.auth_req_id if isinstance(auth_req_id, BackchannelAuthorization) else auth_req_id
+        if not isinstance(request_id, str) or not request_id:
+            raise LumoAuthValidationError("poll_backchannel_token() needs the auth_req_id")
+        if isinstance(auth_req_id, BackchannelAuthorization):
+            interval = auth_req_id.interval if interval is None else interval
+            expires_in = auth_req_id.expires_in if expires_in is None else expires_in
+        build = self._client_auth(
+            client_id=client_id,
+            client_secret=client_secret,
+            client_assertion=client_assertion,
+            client_attestation=client_attestation,
+            method=client_auth_method,
+            repeated=True,
+        )
+        return self._poll_token(
+            {"grant_type": CIBA_GRANT, "auth_req_id": request_id},
+            build,
+            interval=interval,
+            expires_in=expires_in,
+            dpop=dpop,
+            cancel=cancel,
+            sleep=sleep,
+            clock=clock,
+            what="sign-in request",
+        )
+
+    # ── Client attestation (attest_jwt_client_auth) ───────────────────
+
+    def client_attestation_headers(
+        self,
+        attestation: str,
+        instance_key: Any,
+        *,
+        alg: Optional[str] = None,
+        challenge: Optional[str] = None,
+        client_id: Optional[str] = None,
+    ) -> Dict[str, str]:
+        """The two headers of attestation-based client authentication for one request.
+
+        Returns ``{"OAuth-Client-Attestation": <attestation as given>,
+        "OAuth-Client-Attestation-PoP": <a new proof>}``; the proof is signed
+        with *instance_key* for this client's issuer, with ``challenge`` when
+        given. Each proof works once: for several requests, pass a
+        :class:`~lumoauth.ClientAttestation` as ``client_attestation=`` to the
+        calls instead, and the SDK signs a new proof for each request. Send
+        ``client_id`` in the body too (the calls of this SDK do). Needs
+        ``cryptography``.
+        """
+        from lumoauth.client_attestation import ClientAttestation
+
+        made = ClientAttestation(attestation, instance_key, alg=alg, client_id=client_id)
+        return made.headers(self._http.issuer, challenge=challenge)
+
+    # ── Signed request objects (JAR, RFC 9101) ────────────────────────
+
+    def create_request_object(
+        self,
+        params: Mapping[str, Any],
+        *,
+        key: Any,
+        alg: Optional[str] = None,
+        kid: Optional[str] = None,
+        client_id: Optional[str] = None,
+        lifetime: int = 300,
+    ) -> str:
+        """Sign the authorization parameters as a request object (JAR, RFC 9101).
+
+        ``aud`` is this client's issuer identifier, and ``client_id``
+        defaults to the configured client. Send the result as ``request`` in
+        :meth:`push_authorization_request`. See
+        :func:`lumoauth.jar.create_request_object` for the claims, the keys
+        and the algorithms. Sends no request. Needs ``cryptography``.
+        """
+        from lumoauth.jar import create_request_object
+
+        cid = client_id or self._client_id
+        if not cid:
+            raise LumoAuthConfigError("create_request_object() needs the client_id")
+        return create_request_object(
+            params, key=key, client_id=cid, audience=self._http.issuer, alg=alg, kid=kid, lifetime=lifetime
+        )
+
+    # ── Signed authorization responses (JARM) ─────────────────────────
+
+    def verify_authorization_response(
+        self,
+        response: str,
+        *,
+        client_id: Optional[str] = None,
+        expected_state: Optional[str] = None,
+        now: Optional[float] = None,
+    ) -> "AuthorizationResponse":
+        """Verify the ``response`` parameter of a callback (``response_mode=*.jwt``).
+
+        Checks the signature against the organization's keys (read through
+        its discovery document and cached per client), ``alg`` (never
+        ``none`` or HMAC), ``iss`` = this client's issuer, ``aud`` =
+        ``client_id`` (default: the configured client), ``exp`` and, when
+        given, ``expected_state``. Returns
+        :class:`~lumoauth.jarm.AuthorizationResponse`; an error answer of
+        LumoAuth is returned in ``error``, not raised. Needs ``cryptography``.
+
+        Raises:
+            LumoAuthTokenError: The response is not acceptable (``RESPONSE_*``
+                codes, or ``TOKEN_KEYS_UNAVAILABLE`` when the keys cannot be
+                read).
+        """
+        from lumoauth.jarm import AuthorizationResponseVerifier
+
+        cid = client_id or self._client_id
+        if not cid:
+            raise LumoAuthConfigError("verify_authorization_response() needs the client_id (the aud)")
+        verifiers = self._jarm_verifiers
+        verifier = verifiers.get(cid)
+        if verifier is None:
+            verifier = AuthorizationResponseVerifier(
+                self._http.issuer,
+                client_id=cid,
+                verify_tls=self._http.verify_tls,
+                metadata_base=self._http.api_base,
+            )
+            verifiers[cid] = verifier
+        return verifier.verify(response, expected_state=expected_state, now=now)
+
+    # ── Dynamic client registration (RFC 7591 / 7592) ─────────────────
+
+    def register_client(
+        self,
+        metadata: Mapping[str, Any],
+        *,
+        initial_access_token: Optional[str] = None,
+    ) -> ClientRegistration:
+        """Register an OAuth client from its metadata (RFC 7591).
+
+        *metadata* is the JSON metadata document: ``client_name``,
+        ``redirect_uris``, ``grant_types``, ``token_endpoint_auth_method``,
+        ``jwks`` / ``jwks_uri``, ``scope``, ... The request authenticates with
+        ``initial_access_token`` (sent as a bearer token) when one is given,
+        else with the client's API key (it needs the scope
+        ``admin:clients:register``), else with nothing: that works only when
+        the organization allows open registration. A token of
+        ``token_provider`` is never sent here.
+
+        Returns:
+            :class:`ClientRegistration`, with ``client_secret`` and
+            ``registration_access_token`` (shown once) left out of its repr.
+
+        Raises:
+            LumoAuthValidationError: *metadata* is not a mapping, or the
+                answer has no ``client_id``.
+            LumoAuthAuthenticationError: 401, an initial access token is
+                needed or was refused.
+            LumoAuthPermissionDeniedError: 403, registration is off for the
+                organization, or the API key may not register clients.
+            LumoAuthApiError: ``invalid_client_metadata``,
+                ``invalid_redirect_uri``, ...
+        """
+        if not isinstance(metadata, Mapping):
+            raise LumoAuthValidationError("register_client() needs the client metadata as a mapping")
+        if initial_access_token:
+            headers = {"Authorization": f"Bearer {initial_access_token}"}
+        elif self._http.api_key:
+            headers = {"X-API-Key": self._http.api_key}
+        else:
+            headers = {}
+        answer = self._http.call("oauth.registerClient", json=dict(metadata), auth=False, headers=headers)
+        if not isinstance(answer, Mapping):
+            raise LumoAuthValidationError("unexpected registration response")
+        return ClientRegistration.from_answer(answer)
+
+    def get_client_configuration(
+        self,
+        client_id: Union[str, ClientRegistration],
+        registration_access_token: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Read the stored metadata of a registered client (RFC 7592 §2.1).
+
+        Pass the client ID and the ``registration_access_token`` of the
+        registration, or the :class:`ClientRegistration` itself. The answer
+        never holds the client secret or the token.
+
+        Raises:
+            LumoAuthValidationError: The client ID or the token is missing.
+            LumoAuthAuthenticationError: 401 ``invalid_token``: the token is
+                wrong, for another client, or used at another issuer.
+        """
+        if isinstance(client_id, ClientRegistration):
+            registration_access_token = registration_access_token or client_id.registration_access_token
+            client_id = client_id.client_id
+        if not isinstance(client_id, str) or not client_id:
+            raise LumoAuthValidationError("get_client_configuration() needs the client_id")
+        if not registration_access_token:
+            raise LumoAuthValidationError("get_client_configuration() needs the registration_access_token")
+        answer = self._http.call(
+            "oauth.getClientConfiguration",
+            path_params={"client_id": client_id},
+            auth=False,
+            headers={"Authorization": f"Bearer {registration_access_token}"},
+        )
+        if not isinstance(answer, dict):
+            raise LumoAuthValidationError("unexpected client configuration response")
+        return answer
 
     # ── UserInfo ──────────────────────────────────────────────────────
 
-    def userinfo(self, access_token: Optional[str] = None) -> Dict[str, Any]:
+    def userinfo(
+        self, access_token: Optional[str] = None, *, dpop: Optional["DpopProofSigner"] = None
+    ) -> Dict[str, Any]:
         """Fetch OIDC UserInfo.
 
         Uses the client's default credentials unless *access_token* is given.
+        For a DPoP-bound *access_token* pass its ``dpop`` signer: the request
+        then uses the DPoP scheme with a proof (``ath``), and a
+        ``use_dpop_nonce`` answer is retried once with a new proof.
         """
-        headers = (
-            {"Authorization": f"Bearer {access_token}"} if access_token else None
-        )
-        return self._http.call("oauth.userinfo", headers=headers)
+        if access_token:
+            return self._http.call("oauth.userinfo", bearer=access_token, dpop=dpop)
+        return self._http.call("oauth.userinfo")
 
     # ── Internal ──────────────────────────────────────────────────────
 
@@ -311,15 +1143,198 @@ class AuthResource:
         *,
         dpop: Optional["DpopProofSigner"] = None,
         headers: Optional[Mapping[str, str]] = None,
+        apply: Optional[Callable[[Dict[str, str]], Optional[Dict[str, str]]]] = None,
     ) -> Dict[str, Any]:
         # Token endpoints authenticate via the form body or HTTP Basic — never
         # inject the client's default credentials. A DPoP signer adds the
         # proof header (htu = the token endpoint) and the HTTP layer retries
-        # once on use_dpop_nonce.
-        return self._http.call("oauth.token", data=data, auth=False, dpop=dpop, headers=headers)
+        # once on use_dpop_nonce. ``apply`` adds the client authentication
+        # anew for each attempt: LumoAuth spends an assertion's jti (and an
+        # attestation proof's) on the first one, also when it then asks for a
+        # nonce, so the retry needs a new one.
+        if apply is None:
+            return self._http.call("oauth.token", data=data, auth=False, dpop=dpop, headers=headers)
+        return self._http.call(
+            "oauth.token", auth=False, dpop=dpop, headers=headers, prepare=_per_attempt(data, apply)
+        )
+
+    def _key_based_auth(
+        self,
+        data: Dict[str, str],
+        client_id: str,
+        client_secret: Optional[str],
+        client_assertion: Optional[ClientAssertion],
+        client_attestation: Optional[Any],
+    ) -> Optional[Callable[[Dict[str, str]], Optional[Dict[str, str]]]]:
+        """The client authentication of ``exchange_code``, ``refresh_token``, ``client_credentials``.
+
+        A secret goes in the form body at once, as in earlier releases (and
+        ``None`` is returned). For an assertion or an attestation the
+        combination is checked now, and a function is returned that adds a
+        new one to each attempt.
+        """
+        if client_assertion is None and client_attestation is None:
+            if client_secret:
+                data["client_secret"] = client_secret
+            return None
+        _check_client_authentication(
+            client_id=client_id or getattr(client_attestation, "client_id", None),
+            client_secret=client_secret,
+            client_assertion=client_assertion,
+            client_attestation=client_attestation,
+            method="client_secret_post",
+        )
+        audience = self._http.issuer
+
+        def apply(form: Dict[str, str]) -> Optional[Dict[str, str]]:
+            return _client_authentication(
+                form,
+                client_id=client_id,
+                client_secret=client_secret,
+                client_assertion=client_assertion,
+                client_attestation=client_attestation,
+                method="client_secret_post",
+                audience=audience,
+            )
+
+        return apply
+
+    def _poll_token(
+        self,
+        grant: Dict[str, str],
+        build: Callable[[Dict[str, str]], Optional[Dict[str, str]]],
+        *,
+        interval: Optional[float],
+        expires_in: Optional[float],
+        dpop: Optional["DpopProofSigner"],
+        cancel: Optional["threading.Event"],
+        sleep: Optional[Callable[[float], None]],
+        clock: Optional[Callable[[], float]],
+        what: str,
+    ) -> Dict[str, Any]:
+        """The polling rules shared by the device and CIBA grants (RFC 8628 §3.5, CIBA §7.3)."""
+        now = clock or time.monotonic
+        wait = float(interval) if isinstance(interval, (int, float)) and interval > 0 else float(DEFAULT_POLL_INTERVAL)
+        deadline = now() + float(expires_in) if isinstance(expires_in, (int, float)) and expires_in > 0 else None
+        while True:
+            if deadline is not None and now() + wait > deadline:
+                raise LumoAuthApprovalTimeoutError(f"The {what} expired before the user answered.")
+            if cancel is not None:
+                if cancel.is_set() or cancel.wait(wait):
+                    raise LumoAuthApprovalTimeoutError(f"Polling for the {what} was cancelled.")
+            else:
+                (sleep or time.sleep)(wait)
+            try:
+                return self._token_request(dict(grant), dpop=dpop, apply=build)
+            except LumoAuthApiError as exc:
+                if exc.code == "authorization_pending":
+                    continue
+                if exc.code == "slow_down":
+                    wait += SLOW_DOWN_STEP
+                    continue
+                if exc.code == "access_denied":
+                    raise LumoAuthApprovalDeniedError(exc.message or f"The user denied the {what}.") from exc
+                if exc.code == "expired_token":
+                    raise LumoAuthApprovalTimeoutError(exc.message or f"The {what} expired.") from exc
+                raise
+
+    def _client_auth(
+        self,
+        *,
+        client_id: Optional[str],
+        client_secret: Optional[str],
+        client_assertion: Optional[ClientAssertion],
+        client_attestation: Optional[Any],
+        method: str,
+        repeated: bool = False,
+    ) -> Callable[[Dict[str, str]], Optional[Dict[str, str]]]:
+        """Check the client authentication of an application call once.
+
+        Returns a function that adds it to one request (form members, and the
+        headers it returns). Call that function per request: an assertion or
+        an attestation proof works once, so a signer makes a new one each time.
+
+        A call without ``client_id`` uses the configured client ID, and its
+        secret when no other method is given. ``repeated`` (the polls of the
+        device and CIBA grants) refuses a single-use value given as it is.
+        """
+        explicit = client_id is not None
+        # An attestation names its client (its sub): that one, not the configured one.
+        cid = client_id if explicit else (getattr(client_attestation, "client_id", None) or self._client_id)
+        secret = client_secret
+        if secret is None and not explicit and client_assertion is None and client_attestation is None:
+            secret = self._client_secret
+        if repeated and isinstance(client_assertion, str):
+            raise LumoAuthValidationError(
+                "each poll is a new token request and a client assertion works once: pass a "
+                "ClientAssertionSigner or a function that signs a new assertion"
+            )
+        if repeated and isinstance(client_attestation, Mapping):
+            raise LumoAuthValidationError(
+                "each poll is a new token request and an attestation proof works once: pass a "
+                "ClientAttestation, which signs a new proof for each request"
+            )
+        # The combination is checked now, before the first request is sent.
+        _check_client_authentication(
+            client_id=cid or getattr(client_attestation, "client_id", None),
+            client_secret=secret,
+            client_assertion=client_assertion,
+            client_attestation=client_attestation,
+            method=method,
+        )
+        if not (cid or getattr(client_attestation, "client_id", None)):
+            raise LumoAuthConfigError(
+                "client_id is required: pass client_id=..., or create the client with "
+                "LumoAuth(client_id=..., client_secret=...) (LUMOAUTH_CLIENT_ID)"
+            )
+
+        def build(data: Dict[str, str]) -> Optional[Dict[str, str]]:
+            return _client_authentication(
+                data,
+                client_id=cid,
+                client_secret=secret,
+                client_assertion=client_assertion,
+                client_attestation=client_attestation,
+                method=method,
+                audience=self._http.issuer,
+            )
+
+        # The client that the requests are made as (some endpoints need it in the body).
+        build.client_id = cid or getattr(client_attestation, "client_id", None)  # type: ignore[attr-defined]
+        return build
 
 
 _CLIENT_AUTH_METHODS = ("client_secret_basic", "client_secret_post")
+
+
+def _check_client_authentication(
+    *,
+    client_id: Optional[str],
+    client_secret: Optional[str],
+    client_assertion: Any,
+    client_attestation: Any,
+    method: str,
+) -> None:
+    """Refuse a combination of client authentication arguments that cannot work."""
+    given = [
+        name
+        for name, value in (
+            ("client_secret", client_secret),
+            ("client_assertion", client_assertion),
+            ("client_attestation", client_attestation),
+        )
+        if value is not None and value != ""
+    ]
+    if len(given) > 1:
+        raise LumoAuthValidationError(
+            f"pass one of {' and '.join(given)}, not both: the server accepts one method per request"
+        )
+    if (client_secret or client_assertion) and not client_id:
+        raise LumoAuthValidationError("client_id is required with client_secret or client_assertion")
+    if client_secret and method not in _CLIENT_AUTH_METHODS:
+        raise LumoAuthValidationError(
+            f"client_auth_method must be one of {', '.join(_CLIENT_AUTH_METHODS)}"
+        )
 
 
 def _client_authentication(
@@ -327,20 +1342,27 @@ def _client_authentication(
     *,
     client_id: Optional[str],
     client_secret: Optional[str],
-    client_assertion: Optional[str],
+    client_assertion: Optional[ClientAssertion],
     method: str,
+    client_attestation: Optional[Any] = None,
+    audience: Optional[str] = None,
 ) -> Optional[Dict[str, str]]:
     """Add client authentication to a token request; return the headers it needs.
 
     No ``client_id``: nothing is added (the agent case, where the actor token
     authenticates). ``client_id`` alone is sent in the form (a public client).
+    ``client_assertion`` and ``client_attestation`` may be signers that make a
+    new value for *audience* (the issuer) on every call.
     """
-    if client_secret and client_assertion:
-        raise LumoAuthValidationError(
-            "pass client_secret or client_assertion, not both: the server accepts one method per request"
-        )
-    if (client_secret or client_assertion) and not client_id:
-        raise LumoAuthValidationError("client_id is required with client_secret or client_assertion")
+    _check_client_authentication(
+        client_id=client_id or getattr(client_attestation, "client_id", None),
+        client_secret=client_secret,
+        client_assertion=client_assertion,
+        client_attestation=client_attestation,
+        method=method,
+    )
+    if client_attestation is not None:
+        return _attestation_headers(data, client_attestation, client_id, audience)
     if not client_id:
         return None
     if client_assertion:
@@ -349,15 +1371,11 @@ def _client_authentication(
 
         data["client_id"] = client_id
         data["client_assertion_type"] = CLIENT_ASSERTION_TYPE
-        data["client_assertion"] = client_assertion
+        data["client_assertion"] = _assertion_value(client_assertion, client_id, audience)
         return None
     if not client_secret:
         data["client_id"] = client_id
         return None
-    if method not in _CLIENT_AUTH_METHODS:
-        raise LumoAuthValidationError(
-            f"client_auth_method must be one of {', '.join(_CLIENT_AUTH_METHODS)}"
-        )
     if method == "client_secret_post":
         data["client_id"] = client_id
         data["client_secret"] = client_secret
@@ -366,3 +1384,71 @@ def _client_authentication(
     # are URL-safe), so they are not form-encoded first.
     pair = f"{client_id}:{client_secret}".encode("utf-8")
     return {"Authorization": "Basic " + base64.b64encode(pair).decode("ascii")}
+
+
+def _per_attempt(
+    base: Mapping[str, Any], apply: Callable[[Dict[str, Any]], Optional[Dict[str, str]]]
+) -> Callable[[], Dict[str, Any]]:
+    """The ``prepare`` hook of the HTTP layer: a fresh form and its client authentication per attempt."""
+
+    def prepare() -> Dict[str, Any]:
+        form = dict(base)
+        headers = apply(form)
+        return {"data": form, "headers": headers or {}}
+
+    return prepare
+
+
+def _assertion_value(value: ClientAssertion, client_id: str, audience: Optional[str]) -> str:
+    """The assertion to send: as given, from a signer, or from a function."""
+    if isinstance(value, str):
+        return value
+    create = getattr(value, "create", None)
+    if callable(create):
+        if not audience:
+            raise LumoAuthConfigError("the issuer is needed to address a client assertion")
+        return str(create(client_id, audience))
+    if callable(value):
+        signed = value()
+        if not isinstance(signed, str) or not signed:
+            raise LumoAuthValidationError("the client_assertion function returned no JWT")
+        return signed
+    raise LumoAuthValidationError(
+        "client_assertion must be a JWT, a ClientAssertionSigner or a function that returns a JWT"
+    )
+
+
+def _attestation_headers(
+    data: Dict[str, str], value: Any, client_id: Optional[str], audience: Optional[str]
+) -> Dict[str, str]:
+    """The two attestation headers; ``client_id`` goes in the form as well."""
+    from lumoauth.client_attestation import ATTESTATION_HEADER, ATTESTATION_POP_HEADER
+
+    headers_of = getattr(value, "headers", None)
+    if callable(headers_of) and not isinstance(value, Mapping):
+        if not audience:
+            raise LumoAuthConfigError("the issuer is needed to address a client attestation proof")
+        attested = getattr(value, "client_id", None)
+        if client_id and attested and client_id != attested:
+            raise LumoAuthValidationError(
+                f"client_id {client_id!r} is not the client of the attestation ({attested!r})"
+            )
+        headers = dict(headers_of(audience))
+        client_id = client_id or attested
+    elif isinstance(value, Mapping):
+        headers = {str(k): str(v) for k, v in value.items()}
+    elif callable(value):
+        made = value()
+        headers = {str(k): str(v) for k, v in dict(made).items()} if isinstance(made, Mapping) else {}
+    else:
+        raise LumoAuthValidationError(
+            "client_attestation must be a ClientAttestation, the headers it made, or a function"
+        )
+    if not headers.get(ATTESTATION_HEADER) or not headers.get(ATTESTATION_POP_HEADER):
+        raise LumoAuthValidationError(
+            f"client_attestation needs both headers, {ATTESTATION_HEADER} and {ATTESTATION_POP_HEADER}"
+        )
+    if not client_id:
+        raise LumoAuthConfigError("client_id is required with client_attestation")
+    data["client_id"] = client_id
+    return {ATTESTATION_HEADER: headers[ATTESTATION_HEADER], ATTESTATION_POP_HEADER: headers[ATTESTATION_POP_HEADER]}

@@ -36,6 +36,14 @@ keeps the session in a signed cookie that is not encrypted, so the tokens
 in it can be read by anyone who gets the cookie, and a browser keeps no
 cookie larger than 4096 bytes.
 
+``use_par=True`` makes ``/login`` push the sign-in parameters to LumoAuth
+first (RFC 9126), for an application with "Require PAR" or a FAPI 2.0
+profile. ``response_mode="query.jwt"`` asks for a signed authorization
+response (JARM), which ``/callback`` verifies before it uses the code.
+With ``client_assertion=`` (a ``ClientAssertionSigner``), ``request_object_key=``
+and ``dpop=`` the router runs a FAPI 2.0 sign-in, and ``Depends(lumo.api_client)``
+calls your APIs with the user's DPoP-bound token.
+
 ``/logout`` clears the local session and ends the LumoAuth session through
 the end-session endpoint (pass ``end_session_on_logout=False`` to clear only
 the local session). To call an API with the user's access token, refreshed
@@ -83,6 +91,7 @@ from __future__ import annotations
 from .integration import (
     User,
     LumoAuthFastAPI,
+    SessionApiClient,
     lumo_auth_router,
     get_current_user,
     require_auth,
@@ -101,6 +110,7 @@ from .resource import AccessTokenClaims, parse_authorization, require_access_tok
 __all__ = [
     "User",
     "LumoAuthFastAPI",
+    "SessionApiClient",
     "lumo_auth_router",
     "get_current_user",
     "require_auth",

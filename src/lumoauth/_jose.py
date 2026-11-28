@@ -54,14 +54,18 @@ _HASHES = {"256": "SHA256", "384": "SHA384", "512": "SHA512"}
 _PRIVATE_MEMBERS = ("d", "p", "q", "dp", "dq", "qi", "oth", "k")
 
 
-def require_cryptography(feature: str) -> None:
-    """Raise a clear error when ``cryptography`` is not installed."""
+def require_cryptography(feature: str, extra: str = "dpop") -> None:
+    """Raise a clear error when ``cryptography`` is not installed.
+
+    *extra* names the extra to install in the message; ``dpop``, ``verify``
+    and ``aauth`` all bring ``cryptography``.
+    """
     try:
         importlib.import_module("cryptography")
     except ImportError as exc:  # pragma: no cover - depends on the environment
         raise LumoAuthConfigError(
             f"{feature} needs the 'cryptography' package: "
-            'pip install "lumoauth[dpop]"'
+            f'pip install "lumoauth[{extra}]"'
         ) from exc
 
 

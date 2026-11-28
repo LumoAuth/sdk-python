@@ -83,7 +83,7 @@ def test_error_taxonomy_matches_the_contract() -> None:
 
 
 def test_body_codes_raise_the_contract_class() -> None:
-    """A status of http_status_map with a body code of body_code_map raises that class."""
+    """A body code of body_code_map raises that class, on its status and on a 400."""
     from conftest import FakeResponse, FakeSession
     from lumoauth._http import HttpClient
 
@@ -102,6 +102,12 @@ def test_body_codes_raise_the_contract_class() -> None:
         assert isinstance(caught.value, getattr(errors, status_class)), f"{name} is not a {status_class}"
         if "retryAfter" in entry.get("extra", []):
             assert caught.value.retry_after == 7.0
+        # "whatever the HTTP status": the same class on a 400 (RFC 6749 §5.2).
+        session = FakeSession()
+        session.queue(FakeResponse(400, {"error": body_code}))
+        with pytest.raises(getattr(errors, name)) as caught:
+            HttpClient("https://auth.example.com", session=session).request("POST", "/token")
+        assert caught.value.status_code == 400 and caught.value.code == body_code
 
 
 def test_token_exchange_types_match_the_contract() -> None:

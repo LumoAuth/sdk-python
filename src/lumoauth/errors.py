@@ -4,11 +4,15 @@ Mirrors the JS SDK's error hierarchy (same names and codes):
 
     LumoAuthError
     ├── LumoAuthApiError            (any non-2xx HTTP response)
-    │   ├── LumoAuthAuthenticationError   (401, code AUTHENTICATION_ERROR)
-    │   ├── LumoAuthPermissionDeniedError (403, code PERMISSION_DENIED; required_scopes)
+    │   ├── LumoAuthAuthenticationError   (401 or body code invalid_client, code AUTHENTICATION_ERROR)
+    │   ├── LumoAuthPermissionDeniedError (403 or body code unauthorized_client / access_denied,
+    │   │                                  code PERMISSION_DENIED; required_scopes)
     │   ├── LumoAuthNotFoundError         (404, code NOT_FOUND)
     │   └── LumoAuthRateLimitError        (429, code RATE_LIMITED)
-    │       └── LumoAuthBudgetExceededError (429 with body code budget_exceeded, code BUDGET_EXCEEDED)
+    │       └── LumoAuthBudgetExceededError (body code budget_exceeded, code BUDGET_EXCEEDED)
+
+A body code of sdk-contract/errors.json ``body_code_map`` chooses the class
+whatever the HTTP status is; ``status_code`` keeps the status.
     ├── LumoAuthValidationError     (bad input / unexpected response shape)
     │   └── LumoAuthTokenError      (an access token or DPoP proof failed local verification; code names why)
     ├── LumoAuthConfigError         (missing or invalid configuration)

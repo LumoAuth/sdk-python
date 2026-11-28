@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import datetime
 import logging
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from lumoauth._http import HttpClient
 from lumoauth.errors import LumoAuthPermissionDeniedError, LumoAuthValidationError
@@ -19,7 +20,7 @@ if TYPE_CHECKING:  # pragma: no cover
 
 logger = logging.getLogger("lumoauth.agents")
 
-__all__ = ["AgentsResource", "AgentMcpToolDecision", "WorkloadAttestation"]
+__all__ = ["AgentsResource", "AgentMcpToolDecision", "ConnectionToken", "WorkloadAttestation"]
 
 
 @dataclass(frozen=True)
@@ -44,6 +45,50 @@ class WorkloadAttestation:
     def scopes(self) -> List[str]:
         """The issued scope values as a list."""
         return self.scope.split() if self.scope else []
+
+
+@dataclass(frozen=True)
+class ConnectionToken:
+    """A third-party access token from the token vault (:meth:`AgentsResource.get_connection_token`).
+
+    ``access_token`` is the provider's token: send it to the provider's API
+    and nowhere else. It is left out of the ``repr``, so printing or logging
+    the result does not show it. ``expires_at`` is the RFC 3339 time that
+    LumoAuth sent (``None`` when the provider token does not expire);
+    ``expires_at_datetime`` is the same as a ``datetime``.
+    """
+
+    access_token: str = field(repr=False)
+    token_type: str = "Bearer"
+    expires_at: Optional[str] = None
+    scopes: Tuple[str, ...] = ()
+    raw: Dict[str, Any] = field(default_factory=dict, repr=False)
+
+    @property
+    def expires_at_datetime(self) -> Optional[datetime.datetime]:
+        """``expires_at`` as an aware ``datetime``, or ``None``."""
+        if not self.expires_at:
+            return None
+        text = self.expires_at[:-1] + "+00:00" if self.expires_at.endswith("Z") else self.expires_at
+        try:
+            return datetime.datetime.fromisoformat(text)
+        except ValueError:
+            return None
+
+    @classmethod
+    def from_answer(cls, answer: Mapping[str, Any]) -> "ConnectionToken":
+        token = answer.get("access_token")
+        if not isinstance(token, str) or not token:
+            raise LumoAuthValidationError("unexpected token vault response: no access_token")
+        scopes = answer.get("scopes")
+        expires_at = answer.get("expires_at")
+        return cls(
+            access_token=token,
+            token_type=str(answer.get("token_type") or "Bearer"),
+            expires_at=expires_at if isinstance(expires_at, str) and expires_at else None,
+            scopes=tuple(x for x in scopes if isinstance(x, str)) if isinstance(scopes, list) else (),
+            raw=dict(answer),
+        )
 
 
 @dataclass(frozen=True)
@@ -188,7 +233,7 @@ class AgentsResource:
     def attest(
         self,
         agent_id: str,
-        attestation_token: str,
+        attestation_token: Union[str, Callable[[], str]],
         *,
         scopes: Optional[Union[str, Sequence[str]]] = None,
         dpop: Optional["DpopProofSigner"] = None,
@@ -203,7 +248,12 @@ class AgentsResource:
 
         Args:
             agent_id: The agent's ID (``agt_...``).
-            attestation_token: The workload's OIDC token (a JWT).
+            attestation_token: The workload's OIDC token (a JWT), or a function
+                without arguments that fetches a new one. LumoAuth accepts each
+                token once and spends it before it checks the DPoP proof, so
+                with ``dpop`` pass a function: a ``use_dpop_nonce`` retry then
+                sends a new token (a token given as a string is sent again and
+                refused as a replay).
             scopes: Fewer scope values than the agent's capabilities, as a
                 list or a space-separated string. Each value must be covered
                 by a capability of the agent, or LumoAuth answers 400
@@ -232,18 +282,27 @@ class AgentsResource:
         """
         if not isinstance(agent_id, str) or not agent_id.strip():
             raise LumoAuthValidationError("attest() needs the agent_id")
-        if not isinstance(attestation_token, str) or not attestation_token.strip():
+        fetch_token = attestation_token if callable(attestation_token) else None
+        if fetch_token is None and (not isinstance(attestation_token, str) or not attestation_token.strip()):
             raise LumoAuthValidationError("attest() needs the attestation_token")
-        body: Dict[str, Any] = {"attestation_token": attestation_token}
+        base: Dict[str, Any] = {}
         values = scopes.split() if isinstance(scopes, str) else [s for s in (scopes or []) if s]
         if values:
-            body["scope"] = " ".join(values)
+            base["scope"] = " ".join(values)
+
+        def prepare() -> Dict[str, Any]:
+            # A new workload token for each attempt when a function gives them.
+            token = fetch_token() if fetch_token is not None else attestation_token
+            if not isinstance(token, str) or not token.strip():
+                raise LumoAuthValidationError("the attestation_token function returned no token")
+            return {"json": {"attestation_token": token, **base}}
+
         answer = self._http.call(
             "agents.attest",
             path_params={"agent_id": agent_id},
-            json=body,
             auth=False,
             dpop=dpop,
+            prepare=prepare,
         )
         if not isinstance(answer, dict) or not isinstance(answer.get("access_token"), str):
             raise LumoAuthValidationError("unexpected attestation response: no access_token")
@@ -258,6 +317,66 @@ class AgentsResource:
             identity=identity if isinstance(identity, dict) else {},
             raw=answer,
         )
+
+    # ── Token vault (the agent's own token) ───────────────────────────
+
+    def list_connections(self) -> List[Dict[str, Any]]:
+        """The token vault connections that the calling agent may use, with grant status.
+
+        Each item has ``connection_id``, ``name``, ``provider``,
+        ``provider_label``, ``grant_mode``, ``scopes``, ``user_delegated``,
+        ``machine_grant_status`` and ``linked_users``. No secrets. Call it
+        with the agent's own credential.
+
+        Raises:
+            LumoAuthPermissionDeniedError: 403 ``agent_token_required`` (the
+                caller is not an agent) or ``test_token_not_accepted``.
+        """
+        answer = self._http.call("agents.listConnections")
+        connections = answer.get("connections") if isinstance(answer, dict) else None
+        if not isinstance(connections, list):
+            raise LumoAuthValidationError("unexpected token vault response: no connections list")
+        return [c for c in connections if isinstance(c, dict)]
+
+    def get_connection_token(self, connection_id: str, *, user_id: Optional[str] = None) -> ConnectionToken:
+        """A live third-party access token of a token vault connection.
+
+        For a user-delegated connection pass ``user_id`` (the user's ID or
+        e-mail address): LumoAuth answers only when that user linked the
+        account and allowed this agent on it, and the agent may act on
+        behalf of users. For a machine connection leave it out. LumoAuth
+        refreshes a token that is about to expire before it answers. Refresh
+        tokens never leave LumoAuth. The call needs the agent's full
+        credential: a token narrowed with ``scope`` is refused.
+
+        Returns:
+            :class:`ConnectionToken` (the token is not in its ``repr``).
+
+        Raises:
+            LumoAuthValidationError: An empty connection ID or a ``user_id``
+                that is not a string (no request is sent).
+            LumoAuthNotFoundError: ``connection_not_found``, or
+                ``grant_not_found`` (the user has not linked the account).
+            LumoAuthPermissionDeniedError: ``agent_not_allowed``,
+                ``delegation_not_permitted``, ``delegation_not_allowed``,
+                ``connection_disabled``, ``insufficient_scope``.
+            LumoAuthBudgetExceededError: ``budget_exceeded``.
+            LumoAuthRateLimitError: ``rate_limited``.
+            LumoAuthApiError: 409 ``grant_revoked`` / ``grant_expired`` /
+                ``refresh_failed`` (the user must link again), 503
+                ``refresh_in_progress`` / ``provider_unavailable``.
+        """
+        if not isinstance(connection_id, str) or not connection_id.strip():
+            raise LumoAuthValidationError("get_connection_token() needs the connection_id")
+        if user_id is not None and (not isinstance(user_id, str) or not user_id):
+            raise LumoAuthValidationError("user_id must be the user's ID or e-mail address")
+        body: Dict[str, Any] = {"user_id": user_id} if user_id else {}
+        answer = self._http.call(
+            "agents.getConnectionToken", path_params={"connection_id": connection_id}, json=body
+        )
+        if not isinstance(answer, Mapping):
+            raise LumoAuthValidationError("unexpected token vault response")
+        return ConnectionToken.from_answer(answer)
 
     def register(
         self,

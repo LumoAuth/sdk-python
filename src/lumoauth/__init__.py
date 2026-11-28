@@ -68,6 +68,7 @@ from lumoauth.capabilities import (
 )
 from lumoauth.client import LumoAuth
 from lumoauth.client_assertion import CLIENT_ASSERTION_TYPE, ClientAssertionSigner
+from lumoauth.client_attestation import ClientAttestation
 from lumoauth.decorators import require_capability
 from lumoauth.delegation import DelegationChain
 from lumoauth.dpop import DpopKey, DpopProofSigner
@@ -87,8 +88,16 @@ from lumoauth.errors import (
     LumoAuthTokenError,
     LumoAuthValidationError,
 )
+from lumoauth.jarm import AuthorizationResponse, AuthorizationResponseVerifier, verify_authorization_response
 from lumoauth.jit import JITContext
-from lumoauth.resources.agents import AgentMcpToolDecision, WorkloadAttestation
+from lumoauth.resources.agents import AgentMcpToolDecision, ConnectionToken, WorkloadAttestation
+from lumoauth.resources.auth import (
+    BackchannelAuthorization,
+    ClientRegistration,
+    DeviceAuthorization,
+    PushedAuthorizationRequest,
+    TokenIntrospection,
+)
 from lumoauth.resources.mcp import McpToken, McpToolDecision
 from lumoauth.resources.poppy import (
     POPPY_FORWARDED_HEADERS,
@@ -119,6 +128,7 @@ __all__ = [
     # Helpers
     "ClientAssertionSigner",
     "CLIENT_ASSERTION_TYPE",
+    "ClientAttestation",
     "require_capability",
     "normalize_capability",
     "capability_covers",
@@ -129,6 +139,17 @@ __all__ = [
     "McpToken",
     "AgentMcpToolDecision",
     "WorkloadAttestation",
+    "ConnectionToken",
+    # OAuth results of client.auth
+    "TokenIntrospection",
+    "DeviceAuthorization",
+    "BackchannelAuthorization",
+    "ClientRegistration",
+    # Signed authorization responses (JARM)
+    "AuthorizationResponse",
+    "AuthorizationResponseVerifier",
+    "verify_authorization_response",
+    "PushedAuthorizationRequest",
     # Personal Agent Protocol: Session verification
     "PoppyVerification",
     "PoppySessionInfo",

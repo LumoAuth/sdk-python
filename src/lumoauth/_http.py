@@ -44,10 +44,16 @@ _STATUS_ERRORS = {
     429: LumoAuthRateLimitError,
 }
 
-# A body code that names a more specific class than the status does
-# (sdk-contract/errors.json, body_code_map). Only for these statuses.
+# A body code that names the class whatever the status is
+# (sdk-contract/errors.json, body_code_map). OAuth endpoints answer
+# invalid_client with 401, and unauthorized_client and access_denied with
+# 400 (RFC 6749 §5.2); the class must not change with the status, and
+# status_code still tells the answers apart.
 _BODY_CODE_ERRORS = {
-    (429, "budget_exceeded"): LumoAuthBudgetExceededError,
+    "budget_exceeded": LumoAuthBudgetExceededError,
+    "invalid_client": LumoAuthAuthenticationError,
+    "unauthorized_client": LumoAuthPermissionDeniedError,
+    "access_denied": LumoAuthPermissionDeniedError,
 }
 
 
@@ -60,9 +66,12 @@ class HttpClient:
       headers passed per-request always win.
     - Maps error statuses to the typed errors in :mod:`lumoauth.errors`,
       parsing ``error`` / ``code`` / ``error_description`` / ``message``
-      from JSON bodies when present. A 429 with the body code
-      ``budget_exceeded`` raises ``LumoAuthBudgetExceededError`` (a
-      ``LumoAuthRateLimitError``).
+      from JSON bodies when present. Some body codes name the class
+      whatever the status is: ``budget_exceeded`` raises
+      ``LumoAuthBudgetExceededError`` (a ``LumoAuthRateLimitError``),
+      ``invalid_client`` raises ``LumoAuthAuthenticationError``, and
+      ``unauthorized_client`` and ``access_denied`` raise
+      ``LumoAuthPermissionDeniedError``.
     - Wraps ``requests`` transport exceptions in ``LumoAuthNetworkError``.
     - Returns parsed JSON (or ``None`` for 204 / empty bodies).
     - DPoP (RFC 9449): when ``dpop`` holds a
@@ -182,6 +191,8 @@ class HttpClient:
         raw: bool = False,
         dpop: Optional["DpopProofSigner"] = None,
         allow_redirects: Optional[bool] = None,
+        prepare: Optional[Callable[[], Mapping[str, Any]]] = None,
+        bearer: Optional[str] = None,
     ) -> Any:
         """Invoke a route from the :mod:`lumoauth._routes` registry."""
         method, path = self._fill_route(route, path_params)
@@ -197,6 +208,8 @@ class HttpClient:
             raw=raw,
             dpop=dpop,
             allow_redirects=allow_redirects,
+            prepare=prepare,
+            bearer=bearer,
         )
 
     def request(
@@ -213,6 +226,8 @@ class HttpClient:
         raw: bool = False,
         dpop: Optional["DpopProofSigner"] = None,
         allow_redirects: Optional[bool] = None,
+        prepare: Optional[Callable[[], Mapping[str, Any]]] = None,
+        bearer: Optional[str] = None,
     ) -> Any:
         """Send a request to a path (joined to ``base_url``) or a full URL.
 
@@ -223,6 +238,17 @@ class HttpClient:
         ``allow_redirects=False`` makes a redirect answer an error instead of
         a second request: use it for a call whose body must not be sent to
         another address.
+
+        ``prepare`` is called before every attempt and returns the ``data``,
+        ``json`` and extra ``headers`` of that attempt. A body that holds a
+        single-use value (a client assertion, an attestation proof, a
+        workload token) must be made again for the ``use_dpop_nonce`` retry:
+        LumoAuth spends it on the first attempt.
+
+        ``bearer`` is an access token to send with this request instead of
+        the client's credentials. With ``dpop`` it goes out as
+        ``Authorization: DPoP …`` with a proof that carries its ``ath`` (a new
+        proof per attempt); without, as ``Bearer``.
         """
         url = (
             path_or_url
@@ -233,7 +259,13 @@ class HttpClient:
         hdrs: Dict[str, str] = dict(headers or {})
         signer = dpop
         proof_token: Optional[str] = None
-        if auth and "Authorization" not in hdrs and "X-API-Key" not in hdrs:
+        if bearer:
+            if dpop is not None:
+                hdrs["Authorization"] = f"DPoP {bearer}"
+                proof_token = bearer
+            else:
+                hdrs["Authorization"] = f"Bearer {bearer}"
+        elif auth and "Authorization" not in hdrs and "X-API-Key" not in hdrs:
             token = self.token_provider() if self.token_provider else None
             if token:
                 if self.dpop is not None:
@@ -252,14 +284,20 @@ class HttpClient:
 
         for attempt in (0, 1):
             send_headers = dict(hdrs)
+            send_json, send_data = json, data
+            if prepare is not None:
+                parts = prepare()
+                send_json = parts.get("json", json)
+                send_data = parts.get("data", data)
+                send_headers.update(parts.get("headers") or {})
             if add_proof:
                 send_headers["DPoP"] = signer.create_proof(method, url, access_token=proof_token)
             try:
                 resp = self.session.request(
                     method.upper(),
                     url,
-                    json=json,
-                    data=data,
+                    json=send_json,
+                    data=send_data,
                     params=dict(params) if params else None,
                     headers=send_headers,
                     timeout=timeout if timeout is not None else self.timeout,
@@ -293,9 +331,7 @@ class HttpClient:
             return body
 
         message, code = self._extract_error(resp, body)
-        err_cls = _BODY_CODE_ERRORS.get((resp.status_code, code or "")) or _STATUS_ERRORS.get(
-            resp.status_code
-        )
+        err_cls = _BODY_CODE_ERRORS.get(code or "") or _STATUS_ERRORS.get(resp.status_code)
         if err_cls is not None and issubclass(err_cls, LumoAuthRateLimitError):
             # LumoAuthBudgetExceededError is a LumoAuthRateLimitError too.
             retry_after = _parse_retry_after(resp.headers.get("Retry-After"))
