@@ -114,7 +114,7 @@ def test_logout_ends_the_lumoauth_session(fake_session: FakeSession):
     _sign_in(client, fake_session)
     session.store["other"] = "kept"
 
-    r = client.get("/auth/logout")
+    r = client.get("/auth/logout", headers={"Sec-Fetch-Site": "same-origin"})
     assert r.status_code == 302
     location = urlsplit(r.headers["location"])
     assert f"{location.scheme}://{location.netloc}{location.path}" == END_SESSION
@@ -139,7 +139,7 @@ def test_logout_ends_the_lumoauth_session(fake_session: FakeSession):
 def test_logout_by_post_keeps_an_absolute_redirect(fake_session: FakeSession):
     session, client = _app(_config(post_logout_redirect="https://app.example.com/signed-out"))
     _sign_in(client, fake_session)
-    r = client.post("/auth/logout")
+    r = client.post("/auth/logout", headers={"Origin": "http://testserver"})
     assert r.status_code == 302
     query = parse_qs(urlsplit(r.headers["location"]).query)
     assert query["post_logout_redirect_uri"] == ["https://app.example.com/signed-out"]
@@ -149,7 +149,7 @@ def test_logout_survives_a_failed_revocation(fake_session: FakeSession):
     session, client = _app(_config())
     _sign_in(client, fake_session)
     fake_session.queue(FakeResponse(503, {"error": "unavailable"}))
-    r = client.get("/auth/logout")
+    r = client.get("/auth/logout", headers={"Sec-Fetch-Site": "same-origin"})
     assert r.status_code == 302 and r.headers["location"].startswith(END_SESSION + "?")
     assert "__lumoauth" not in session.store
 
@@ -159,7 +159,7 @@ def test_logout_can_clear_only_the_local_session(fake_session: FakeSession):
     _sign_in(client, fake_session)
     # The ID token is not kept: nothing would use it.
     assert "id_token" not in session.store["__lumoauth"]["tokens"]
-    r = client.get("/auth/logout")
+    r = client.get("/auth/logout", headers={"Sec-Fetch-Site": "same-origin"})
     assert (r.status_code, r.headers["location"]) == (302, "/bye")
     assert fake_session.calls == []  # no revocation
     assert "__lumoauth" not in session.store
@@ -172,13 +172,13 @@ def test_logout_can_clear_only_the_local_session(fake_session: FakeSession):
         ),
         prefix="/auth",
     )
-    r = TestClient(MemorySession(app), follow_redirects=False).get("/auth/logout")
+    r = TestClient(MemorySession(app), follow_redirects=False).get("/auth/logout", headers={"Sec-Fetch-Site": "same-origin"})
     assert (r.status_code, r.headers["location"]) == (302, "/")
 
 
 def test_logout_when_nobody_is_signed_in_stays_local(fake_session: FakeSession):
     session, client = _app(_config())
-    r = client.get("/auth/logout")
+    r = client.get("/auth/logout", headers={"Sec-Fetch-Site": "same-origin"})
     assert (r.status_code, r.headers["location"]) == (302, "/")
     assert fake_session.calls == []
 
@@ -353,7 +353,7 @@ def test_a_session_from_an_older_release_still_works(fake_session: FakeSession):
         "user": {"sub": "user-1"},
     }
     assert client.get("/api/token").json() == {"access_token": "old"}
-    r = client.get("/auth/logout")
+    r = client.get("/auth/logout", headers={"Sec-Fetch-Site": "same-origin"})
     assert parse_qs(urlsplit(r.headers["location"]).query)["id_token_hint"] == ["id"]
 
 

@@ -22,7 +22,7 @@ from lumoauth.resources.auth import AuthResource
 
 try:
     from fastapi import APIRouter, Depends, HTTPException, Request, status
-    from fastapi.responses import RedirectResponse, JSONResponse
+    from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 except ImportError as exc:  # pragma: no cover
     raise ImportError(
         "lumoauth.fastapi requires `fastapi` to be installed. "
@@ -92,6 +92,22 @@ class LumoAuthFastAPI:
     ``end_session_on_logout`` (default ``True``): the logout route also ends
     the user's LumoAuth session. ``False`` clears only the local session.
 
+    The logout route follows the sign-out rule against logout CSRF: a GET
+    signs out at once only when ``Sec-Fetch-Site`` is ``same-origin`` or
+    ``none``; any other GET gets a confirmation page whose button POSTs to the
+    route. A POST signs out only when ``Origin`` is the app's own origin (or,
+    without ``Origin`` or with ``Origin: null``, ``Sec-Fetch-Site`` is
+    ``same-origin``); anything else is 403. ``logout_allowed_origins`` (default empty) lists other origins
+    whose POST is accepted too, such as ``["https://portal.acme.com"]``.
+
+    ``authorization_details`` (RFC 9396, default ``None``): a list of objects
+    with a ``type`` that every sign-in asks for, or a function
+    ``(request) -> list | None`` that chooses them per sign-in. They are sent
+    as a parameter, in the pushed request, or as a claim of the request
+    object. A query parameter of the login route never sets them. The
+    granted details of the token response stay in the session
+    (``tokens["authorization_details"]``).
+
     ``use_par`` (default ``False``): the login route first sends the
     authorization parameters to LumoAuth's pushed authorization request
     endpoint (RFC 9126), with the client's credentials, and redirects the
@@ -137,6 +153,8 @@ class LumoAuthFastAPI:
     end_session_on_logout: bool = True
     use_par: bool = False
     response_mode: Optional[str] = None
+    logout_allowed_origins: Any = ()
+    authorization_details: Any = None
     client_assertion: Any = None
     client_attestation: Any = None
     request_object_key: Any = None
@@ -164,6 +182,9 @@ class LumoAuthFastAPI:
 
             require_cryptography("A signed authorization response (response_mode)", extra="verify")
         self._check_key_options()
+        self.logout_allowed_origins = _checked_origins(self.logout_allowed_origins)
+        if self.authorization_details is not None and not callable(self.authorization_details):
+            self.authorization_details = _checked_details(self.authorization_details)
         if self.custom_domain is not None:
             # A custom domain that is set wins over the base URL.
             self.base_url = self.custom_domain
@@ -208,6 +229,30 @@ class LumoAuthFastAPI:
 
             require_cryptography("A signed request object (request_object_key)", extra="verify")
         self._dpop_signer = _coerce_dpop_signer(self.dpop)
+
+    def _sign_in_details(self, request: Request) -> Optional[str]:
+        """The ``authorization_details`` of one sign-in, as JSON text, or ``None``."""
+        from lumoauth.authorization_details import authorization_details_param
+
+        value = self.authorization_details
+        if callable(value):
+            value = value(request)
+            if value is None:
+                return None
+            return authorization_details_param(_checked_details(value))
+        return authorization_details_param(value) if value is not None else None
+
+    def _same_origin_post(self, request: Request) -> bool:
+        """The sign-out POST rule: ``Origin`` is this app (or an allowed origin);
+        without ``Origin``, or with ``Origin: null`` (a page of the app with
+        ``Referrer-Policy: no-referrer`` sends it on its own form),
+        ``Sec-Fetch-Site`` must be ``same-origin``. The browser sets that
+        header; a page cannot."""
+        origin = request.headers.get("origin")
+        if origin is None or origin.strip().lower() == "null":
+            return request.headers.get("sec-fetch-site", "").lower() == "same-origin"
+        own = f"{request.url.scheme}://{request.url.netloc}".lower()
+        return origin.rstrip("/").lower() in (own, *self.logout_allowed_origins)
 
     def _client_credentials(self) -> Dict[str, Any]:
         """The client authentication arguments of the router's own token requests."""
@@ -335,6 +380,10 @@ class LumoAuthFastAPI:
             kept["id_token"] = id_token
         if str(tokens.get("token_type") or "").lower() == "dpop":
             kept["token_type"] = "DPoP"
+        # RFC 9396: what was granted; a refresh without the member keeps the grant.
+        details = tokens.get("authorization_details", previous.get("authorization_details"))
+        if isinstance(details, list) and details:
+            kept["authorization_details"] = details
         return kept
 
     def access_token(self, request: Request) -> str:
@@ -544,6 +593,9 @@ class LumoAuthFastAPI:
             }
             if cfg.response_mode:
                 params["response_mode"] = cfg.response_mode
+            details = cfg._sign_in_details(request)
+            if details is not None:
+                params["authorization_details"] = details
             if cfg.use_par:
                 # RFC 9126: push the parameters first; the browser carries
                 # only client_id and request_uri.
@@ -662,8 +714,25 @@ class LumoAuthFastAPI:
             return RedirectResponse(flow["return_to"], status_code=302)
 
         @router.get("/logout")
+        def logout_get(request: Request) -> Response:
+            # Logout CSRF: another site can link to this address. A GET signs
+            # out at once only when the browser says that it is not
+            # cross-site; otherwise the person confirms on a page.
+            if request.headers.get("sec-fetch-site", "").lower() not in ("same-origin", "none"):
+                return _sign_out_confirmation(request.url.path)
+            return sign_out(request)
+
         @router.post("/logout")
-        def logout(request: Request) -> RedirectResponse:
+        def logout_post(request: Request) -> Response:
+            if not cfg._same_origin_post(request):
+                return JSONResponse(
+                    {"error": "forbidden", "error_description": "Sign-out must come from this app"},
+                    status_code=403,
+                    headers={"Cache-Control": "no-store"},
+                )
+            return sign_out(request)
+
+        def sign_out(request: Request) -> RedirectResponse:
             tokens = _read_state(request).get("tokens") or {}
             # Wipe LumoAuth state but leave any unrelated session keys alone.
             _clear_state(request)
@@ -804,6 +873,8 @@ def lumo_auth_router(
     client_attestation: Any = None,
     request_object_key: Any = None,
     dpop: Any = None,
+    logout_allowed_origins: Any = (),
+    authorization_details: Any = None,
 ) -> APIRouter:
     """Build an APIRouter with /login, /callback, /logout mounted.
 
@@ -852,6 +923,8 @@ def lumo_auth_router(
         client_attestation=client_attestation,
         request_object_key=request_object_key,
         dpop=dpop,
+        logout_allowed_origins=logout_allowed_origins,
+        authorization_details=authorization_details,
     ).router()
 
 
@@ -881,6 +954,68 @@ def _absolute_url(request: Request, path: str) -> str:
     scheme = request.url.scheme
     host = request.url.netloc
     return f"{scheme}://{host}{path}"
+
+
+_ORIGIN = re.compile(r"^https?://[^/?#\s]+$")
+
+
+def _checked_details(value: Any) -> Any:
+    """``authorization_details`` of the router, checked (a configuration error otherwise)."""
+    from lumoauth.authorization_details import check_authorization_details
+    from lumoauth.errors import LumoAuthValidationError
+
+    try:
+        return check_authorization_details(value)
+    except LumoAuthValidationError as exc:
+        raise LumoAuthConfigError(f"authorization_details: {exc.message}") from exc
+
+
+def _checked_origins(value: Any) -> Tuple[str, ...]:
+    """``logout_allowed_origins`` as lower-case origins without a trailing slash."""
+    if value is None:
+        return ()
+    if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple, set, frozenset)):
+        raise LumoAuthConfigError("logout_allowed_origins must be a list of origins, such as ['https://portal.acme.com']")
+    origins = []
+    for item in value:
+        text = str(item).strip().rstrip("/").lower()
+        if not _ORIGIN.match(text):
+            raise LumoAuthConfigError(f"{item!r} is not an origin (scheme://host[:port], no path)")
+        origins.append(text)
+    return tuple(origins)
+
+
+def _sign_out_confirmation(action: str) -> HTMLResponse:
+    """The page for a sign-out GET that may come from another site: no state change.
+
+    Its policy has no ``form-action``: Chromium checks that directive on every
+    redirect after the form's POST, so it would block the redirect to
+    LumoAuth's end-session endpoint (the app session would end, the LumoAuth
+    session would not).
+    """
+    from html import escape
+
+    page = (
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+        "<title>Sign out</title></head><body><main>"
+        "<p>Do you want to sign out?</p>"
+        f"<form method=\"post\" action=\"{escape(action, quote=True)}\">"
+        "<button type=\"submit\">Sign out</button></form>"
+        "</main></body></html>"
+    )
+    return HTMLResponse(
+        page,
+        headers={
+            "Cache-Control": "no-store",
+            "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
+            "X-Frame-Options": "DENY",
+            "X-Content-Type-Options": "nosniff",
+            # Not no-referrer: with it the browser sends "Origin: null" on
+            # the form's POST, and the POST rule could not see this origin.
+            "Referrer-Policy": "same-origin",
+        },
+    )
 
 
 # Response modes that the GET callback route can read.

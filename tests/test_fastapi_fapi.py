@@ -244,7 +244,7 @@ def test_sign_out_revokes_with_the_key_and_keeps_the_id_token_hint_after_a_refre
     client.get("/api/token")
     fake_session.calls.clear()
     fake_session.queue(FakeResponse(200, {}))
-    r = client.get("/auth/logout")
+    r = client.get("/auth/logout", headers={"Sec-Fetch-Site": "same-origin"})
     assert parse_qs(urlsplit(r.headers["location"]).query)["id_token_hint"] == ["id-1"]
     _, url, kw = fake_session.last
     assert url == f"{ISSUER}/oauth/revoke"
@@ -284,5 +284,5 @@ def test_a_plain_router_keeps_the_id_token_across_a_refresh_for_the_sign_out(fak
     client.get("/api/token")
     assert session.store["__lumoauth"]["tokens"]["id_token"] == "id-1"
     fake_session.queue(FakeResponse(200, {}))
-    r = client.get("/auth/logout")
+    r = client.get("/auth/logout", headers={"Sec-Fetch-Site": "same-origin"})
     assert parse_qs(urlsplit(r.headers["location"]).query)["id_token_hint"] == ["id-1"]

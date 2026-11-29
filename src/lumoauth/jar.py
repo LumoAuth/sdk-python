@@ -43,6 +43,7 @@ from lumoauth._jose import (
     require_cryptography,
     sign,
 )
+from lumoauth.authorization_details import check_authorization_details
 from lumoauth.errors import LumoAuthConfigError, LumoAuthValidationError
 
 __all__ = [
@@ -139,6 +140,9 @@ def create_request_object(
             raise LumoAuthValidationError(f"{name!r} cannot be a parameter of a request object")
         if name == "scope" and not isinstance(value, str):
             value = " ".join(str(v) for v in value if v)
+        elif name == "authorization_details":
+            # RFC 9396 §3: a JSON array claim (JSON text is parsed first).
+            value = check_authorization_details(value)
         claims[str(name)] = value
     if claims.get("client_id", client_id) != client_id:
         raise LumoAuthValidationError(

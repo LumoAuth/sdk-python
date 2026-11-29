@@ -40,6 +40,7 @@ if client.permissions.check("document.edit"):
   - [Introspect a token](#introspect-a-token)
   - [Device sign-in](#device-sign-in)
   - [Pushed authorization requests](#pushed-authorization-requests)
+  - [Rich authorization requests (`authorization_details`)](#rich-authorization-requests-authorization_details)
   - [Sign-in approved on the user's phone (CIBA)](#sign-in-approved-on-the-users-phone-ciba)
   - [Register a client (dynamic registration)](#register-a-client-dynamic-registration)
   - [Signed requests and responses (JAR and JARM)](#signed-requests-and-responses-jar-and-jarm)
@@ -688,6 +689,51 @@ see [Signed requests and responses](#signed-requests-and-responses-jar-and-jarm)
 The [FastAPI integration](#fastapi-integration) does all of this with
 `use_par=True`.
 
+### Rich authorization requests (`authorization_details`)
+
+A sign-in can ask for more than scopes (RFC 9396): a list of objects, each
+with a `type` and the members of that type. LumoAuth accepts the types that
+the organization defines and that the application may request, with the
+common members `actions`, `locations`, `datatypes`, `identifier` and
+`privileges`.
+
+```python
+details = [{"type": "payment_initiation", "actions": ["initiate"],
+            "locations": ["https://bank.example.com/payments"], "identifier": "invoice-4711"}]
+url = client.auth.authorization_url(client_id="client_…", redirect_uri=…, state=state,
+                                    code_challenge=challenge, authorization_details=details)
+```
+
+`push_authorization_request()` (in `params` or as the argument),
+`device_authorization()`, `backchannel_authorize()` and
+`create_request_object()` take it the same way. A refused value comes back
+as `invalid_authorization_details`: a `LumoAuthApiError` (400) from PAR and
+the device call, and an error on the callback from the authorization
+endpoint.
+
+A token request can ask for a subset of the grant:
+`exchange_code()`, `refresh_token()`, `poll_device_token()` and
+`poll_backchannel_token()` take `authorization_details` too. `[]` asks for
+none; without the argument the token carries the whole grant, and a refresh
+keeps it. A wider set is refused with `invalid_authorization_details`.
+
+```python
+fresh = client.auth.refresh_token(tokens["refresh_token"], client_id="client_…", client_secret="…",
+                                  authorization_details=[{"type": "payment_initiation", "actions": ["status"],
+                                                          "identifier": "invoice-4711"}])
+```
+ The SDK sends it as one
+compact JSON value, and inside a request object as a JSON array. It checks
+only the shape: a non-empty list of objects, each with a non-empty `type`
+(JSON text is accepted and checked). LumoAuth checks the types and their
+members. What LumoAuth granted is in the token response
+(`tokens["authorization_details"]`), in
+`TokenIntrospection.authorization_details` and in
+`AccessTokenClaims.authorization_details`; members that the SDK does not know
+are kept. In the FastAPI router, pass `authorization_details=` as a list, or
+as a function `(request) -> list | None` that chooses the details for each
+sign-in. A query parameter of `/auth/login` never sets them.
+
 ### Sign-in approved on the user's phone (CIBA)
 
 A call centre or a back office can ask a known user to approve a sign-in on
@@ -892,7 +938,7 @@ How it works:
    refresh token. Then it sends the browser to LumoAuth's end-session
    endpoint with the ID token as `id_token_hint`. LumoAuth ends the user's
    session there and redirects to `post_logout_redirect`. The route accepts
-   GET and POST.
+   GET and POST, with the rule against cross-site sign-out below.
 
 The app **must** add `SessionMiddleware`. The router keeps its state in the
 session under the key `__lumoauth`, never in URLs. Without the middleware,
@@ -912,6 +958,27 @@ the sign-in page.
 
 For your own sign-out route, `client.auth.end_session_url(id_token_hint=…,
 post_logout_redirect_uri=…, state=…)` builds the same address.
+
+**Sign-out from another site.** Another site could link to `/auth/logout`
+and sign the user out of your app and of LumoAuth (logout CSRF). The route
+therefore follows this rule:
+
+| Request | Result |
+|---|---|
+| GET with `Sec-Fetch-Site: same-origin` or `none` (a link in your app, a typed address) | Signs out at once |
+| Any other GET (from another site, or a browser that sends no `Sec-Fetch-Site`) | A small page with one sentence and a **Sign out** button that POSTs to the route; nothing changes until the user presses it. The page sends `Cache-Control: no-store`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'; base-uri 'none'`, `X-Frame-Options: DENY` and `X-Content-Type-Options: nosniff` |
+| POST whose `Origin` is your app (or, without `Origin` or with `Origin: null`, with `Sec-Fetch-Site: same-origin`) | Signs out |
+| Any other POST | `403`, nothing changes |
+
+A sign-out form on a page of your app works as before. Behind a proxy that
+ends TLS, run uvicorn with `--proxy-headers` (and `--forwarded-allow-ips`),
+so that the app sees its public origin. `logout_allowed_origins=
+["https://portal.acme.com"]` accepts a POST from another trusted origin too
+(default: none). The ID token stays the `id_token_hint` of every sign-out.
+If you add a `Content-Security-Policy` to your pages yourself, leave
+`form-action` out of the one on this route: browsers check it on every
+redirect after the form's POST, and the redirect to LumoAuth's end-session
+endpoint would be blocked.
 
 **Call an API with the user's access token.** Create the configuration
 yourself, so that the router and the `access_token` dependency share it:
@@ -2358,10 +2425,10 @@ LumoAuth(*, api_key=None, base_url=None, org_id=None, token_provider=None,
 
 | Method | What it does | Credential |
 |---|---|---|
-| `authorization_url(*, client_id=None, redirect_uri=None, scope="openid profile email", state=None, response_type="code", code_challenge=None, code_challenge_method=None, prompt=None, access_type=None, extra=None, request_uri=None)` | Builds the URL for the authorization-code flow; with `request_uri` it carries only `client_id` and `request_uri`. `client_id` defaults to the configured one | none (no request) |
+| `authorization_url(*, client_id=None, redirect_uri=None, scope="openid profile email", state=None, response_type="code", code_challenge=None, code_challenge_method=None, prompt=None, access_type=None, extra=None, request_uri=None, authorization_details=None)` | Builds the URL for the authorization-code flow; with `request_uri` it carries only `client_id` and `request_uri`. `client_id` defaults to the configured one | none (no request) |
 | `push_authorization_request(params, *, client_id=None, client_secret=None, client_assertion=None, client_attestation=None, client_auth_method="client_secret_basic", dpop=None)` | RFC 9126 pushed authorization request; `params` are the authorization parameters or a signed `request`; returns `PushedAuthorizationRequest` (`request_uri`, `expires_in`, `raw`) | [client authentication](#client-authentication-of-an-application) |
-| `exchange_code(code, redirect_uri, *, client_id, client_secret=None, code_verifier=None, dpop=None, client_assertion=None, client_attestation=None)` | Exchanges an authorization code for tokens | form body; or `private_key_jwt` / attestation |
-| `refresh_token(refresh_token, *, client_id, client_secret=None, scopes=None, dpop=None, client_assertion=None, client_attestation=None)` | Refreshes an access token | the same |
+| `exchange_code(code, redirect_uri, *, client_id, client_secret=None, code_verifier=None, dpop=None, client_assertion=None, client_attestation=None, authorization_details=None)` | Exchanges an authorization code for tokens | form body; or `private_key_jwt` / attestation |
+| `refresh_token(refresh_token, *, client_id, client_secret=None, scopes=None, dpop=None, client_assertion=None, client_attestation=None, authorization_details=None)` | Refreshes an access token | the same |
 | `client_credentials(client_id, client_secret=None, scopes=None, dpop=None, *, client_assertion=None, resource=None, client_attestation=None)` | Client-credentials grant; `dpop` (a `DpopProofSigner`) makes the token DPoP-bound; `resource` (RFC 8707) becomes the token's `aud`; one of `client_secret`, `client_assertion` (a JWT, a `ClientAssertionSigner` or a function) and `client_attestation` | form body, or the attestation headers |
 | `token_exchange(subject_token, *, actor_token=None, audience=None, scopes=None, subject_token_type=ACCESS_TOKEN_TYPE, actor_token_type=ACCESS_TOKEN_TYPE, resource=None, dpop=None, client_id=None, client_secret=None, client_assertion=None, client_auth_method="client_secret_basic", client_attestation=None)` | RFC 8693 token exchange; `resource` becomes `aud`; `dpop` binds the new token; `client_id` with `client_secret` or `client_assertion` authenticates an application | form body, or HTTP Basic |
 | `revoke(token, *, token_type_hint=None, client_id=None, client_secret=None, client_assertion=None, client_attestation=None)` | Revokes an access or refresh token | form body; or `private_key_jwt` / attestation |
@@ -2632,8 +2699,8 @@ a query string.
 
 | Name | What it does |
 |---|---|
-| `lumo_auth_router(*, base_url=None, organization=None, client_id, client_secret=None, callback_path="/auth/callback", scope="openid profile email", post_login_redirect="/", post_logout_redirect="/", custom_domain=None, end_session_on_logout=True, use_par=False, response_mode=None, client_assertion=None, client_attestation=None, request_object_key=None, dpop=None)` | Router with `/login`, `/callback` and `/logout`. Pass `base_url` and `organization`, or `custom_domain`. `/logout` ends the LumoAuth session too, unless `end_session_on_logout=False`. `use_par=True` pushes the sign-in parameters first (RFC 9126). `response_mode="query.jwt"` asks for a signed response, which `/callback` verifies. The key options run a FAPI 2.0 sign-in |
-| `LumoAuthFastAPI(base_url=None, organization=None, client_id, client_secret=None, …, end_session_on_logout=True, use_par=False, response_mode=None, client_assertion=None, client_attestation=None, request_object_key=None, dpop=None)` | The same options as `lumo_auth_router()`, as an object; `Depends(lumo.access_token)` and `Depends(lumo.api_client)` |
+| `lumo_auth_router(*, base_url=None, organization=None, client_id, client_secret=None, callback_path="/auth/callback", scope="openid profile email", post_login_redirect="/", post_logout_redirect="/", custom_domain=None, end_session_on_logout=True, use_par=False, response_mode=None, client_assertion=None, client_attestation=None, request_object_key=None, dpop=None, logout_allowed_origins=(), authorization_details=None)` | Router with `/login`, `/callback` and `/logout`. Pass `base_url` and `organization`, or `custom_domain`. `/logout` ends the LumoAuth session too, unless `end_session_on_logout=False`. `use_par=True` pushes the sign-in parameters first (RFC 9126). `response_mode="query.jwt"` asks for a signed response, which `/callback` verifies. The key options run a FAPI 2.0 sign-in |
+| `LumoAuthFastAPI(base_url=None, organization=None, client_id, client_secret=None, …, end_session_on_logout=True, use_par=False, response_mode=None, client_assertion=None, client_attestation=None, request_object_key=None, dpop=None, logout_allowed_origins=(), authorization_details=None)` | The same options as `lumo_auth_router()`, as an object; `Depends(lumo.access_token)` and `Depends(lumo.api_client)` |
 | `SessionApiClient` | From `Depends(lumo.api_client)`: `request(method, url, **kwargs)` with the user's token (DPoP proof per request, one `use_dpop_nonce` retry), `headers(method, url)`, `token_type` |
 | `lumo.router()` | Builds the router from the configuration |
 | `lumo.access_token(request)` | Dependency that returns the user's access token, refreshed when it expires in less than 60 seconds; answers 401 or 503 |
@@ -2714,6 +2781,27 @@ They are skipped when neither exists.
 
 ### Unreleased
 
+- FastAPI: `/auth/logout` now follows a rule against sign-out from another
+  site (logout CSRF). A GET signs out at once only with `Sec-Fetch-Site`
+  `same-origin` or `none`; any other GET gets a confirmation page with a
+  button that POSTs to the route. A POST must come from the app's own origin
+  (`Origin`, or `Sec-Fetch-Site: same-origin` when `Origin` is missing or
+  `null`, which a page with `Referrer-Policy: no-referrer` sends), otherwise
+  `403`. `logout_allowed_origins` allows other trusted origins.
+  Earlier releases signed out on every GET and POST: a test or a client that
+  calls the route without these headers now gets the page (GET) or `403`
+  (POST).
+- RFC 9396 `authorization_details`: `authorization_url()`,
+  `push_authorization_request()`, `device_authorization()`,
+  `backchannel_authorize()`, `create_request_object()` (as a JSON array
+  claim) and the FastAPI router (`authorization_details=` as a list or a
+  function per sign-in) take it; the SDK checks only "a non-empty list of
+  objects with a `type`" (`lumoauth.authorization_details`).
+  `TokenIntrospection.authorization_details` and
+  `AccessTokenClaims.authorization_details` expose what was granted; token
+  responses keep the member, and the router keeps it in the session.
+  `exchange_code()`, `refresh_token()`, `poll_device_token()` and
+  `poll_backchannel_token()` take it to ask for a subset (`[]` for none).
 - The FastAPI router runs a FAPI 2.0 sign-in: `client_assertion` (a
   `ClientAssertionSigner`) or `client_attestation`, `request_object_key`
   (JAR, with `use_par=True`), `response_mode="query.jwt"` and `dpop` (DPoP

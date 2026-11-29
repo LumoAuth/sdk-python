@@ -12,6 +12,11 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, 
 from urllib.parse import urlencode
 
 from lumoauth._http import HttpClient
+from lumoauth.authorization_details import (
+    AuthorizationDetails,
+    authorization_details_param,
+    granted_authorization_details,
+)
 from lumoauth.errors import (
     LumoAuthApiError,
     LumoAuthApprovalDeniedError,
@@ -68,7 +73,9 @@ def _form_params(params: Mapping[str, Any]) -> Dict[str, Any]:
     for key, value in params.items():
         if value is None:
             continue
-        if key == "scope" and not isinstance(value, str):
+        if key == "authorization_details":
+            body[key] = authorization_details_param(value)  # one JSON value (RFC 9396 §2)
+        elif key == "scope" and not isinstance(value, str):
             joined = _scope_value(value)
             if joined:
                 body[key] = joined
@@ -79,6 +86,12 @@ def _form_params(params: Mapping[str, Any]) -> Dict[str, Any]:
         else:
             body[str(key)] = str(value)
     return body
+
+
+def _add_subset(data: Dict[str, Any], value: Any) -> None:
+    """A token request's ``authorization_details`` (a subset of the grant; ``[]`` = none)."""
+    if value is not None:
+        data["authorization_details"] = authorization_details_param(value, allow_empty=True)
 
 
 def _scope_value(scope: Union[str, Sequence[str], None]) -> Optional[str]:
@@ -192,6 +205,8 @@ class TokenIntrospection:
     aud: Union[str, List[str], None] = None
     jti: Optional[str] = None
     act: Optional[Dict[str, Any]] = None
+    #: RFC 9396 details granted to the token (objects with a ``type``; other members kept).
+    authorization_details: Tuple[Dict[str, Any], ...] = ()
     raw: Dict[str, Any] = field(default_factory=dict, repr=False)
 
     @property
@@ -226,6 +241,7 @@ class TokenIntrospection:
             aud=aud if isinstance(aud, (str, list)) else None,
             jti=_str_or_none(answer.get("jti")),
             act=act if isinstance(act, dict) else None,
+            authorization_details=granted_authorization_details(answer.get("authorization_details")),
             raw=dict(answer),
         )
 
@@ -289,6 +305,7 @@ class AuthResource:
         access_type: Optional[str] = None,
         extra: Optional[Mapping[str, str]] = None,
         request_uri: Optional[str] = None,
+        authorization_details: Optional[AuthorizationDetails] = None,
     ) -> str:
         """Build the URL to redirect a user to for the authorization-code flow.
 
@@ -296,6 +313,10 @@ class AuthResource:
         the URL carries only ``client_id`` and ``request_uri`` (RFC 9126 §4):
         every other parameter was pushed, and the other arguments are not
         used. ``client_id`` defaults to the configured client ID.
+
+        ``authorization_details`` (RFC 9396: a list of objects with a
+        ``type``, or its JSON text) asks for rich authorization; the SDK
+        checks only that shape and sends it as one JSON value.
 
         This method sends no request.
         """
@@ -323,8 +344,12 @@ class AuthResource:
             params["prompt"] = prompt
         if access_type:
             params["access_type"] = access_type
+        if authorization_details is not None:
+            params["authorization_details"] = authorization_details_param(authorization_details)
         if extra:
             params.update(extra)
+            if "authorization_details" in extra:
+                params["authorization_details"] = authorization_details_param(extra["authorization_details"])
         return f"{self._http.base_url}{path}?{urlencode(params)}"
 
     # ── Pushed authorization requests (RFC 9126) ──────────────────────
@@ -339,11 +364,13 @@ class AuthResource:
         client_attestation: Optional[Any] = None,
         client_auth_method: str = "client_secret_basic",
         dpop: Optional["DpopProofSigner"] = None,
+        authorization_details: Optional[AuthorizationDetails] = None,
     ) -> PushedAuthorizationRequest:
         """Send the parameters of an authorization request to LumoAuth first (RFC 9126).
 
         *params* are the usual authorization parameters (``redirect_uri``,
-        ``scope``, ``state``, ``code_challenge``, ``response_mode``, ...), or
+        ``scope``, ``state``, ``code_challenge``, ``response_mode``,
+        ``authorization_details`` as a list, ...), or
         a signed request object as ``request`` (see
         :meth:`create_request_object`). ``response_type`` defaults to
         ``code`` when there is no ``request``; ``scope`` may be a list. The
@@ -364,6 +391,10 @@ class AuthResource:
                 ``invalid_request_object``, ...
         """
         body = _form_params(params)
+        if authorization_details is not None:
+            if "authorization_details" in body:
+                raise LumoAuthValidationError("pass authorization_details in params or as the argument, not both")
+            body["authorization_details"] = authorization_details_param(authorization_details)
         if "request_uri" in body:
             raise LumoAuthValidationError("request_uri is not allowed in a pushed authorization request")
         build = self._client_auth(
@@ -435,6 +466,7 @@ class AuthResource:
         dpop: Optional["DpopProofSigner"] = None,
         client_assertion: Optional[ClientAssertion] = None,
         client_attestation: Optional[Any] = None,
+        authorization_details: Optional[AuthorizationDetails] = None,
     ) -> Dict[str, Any]:
         """Exchange an authorization code for tokens.
 
@@ -444,6 +476,10 @@ class AuthResource:
         without a secret passes ``client_assertion`` (``private_key_jwt``: a
         JWT, a ``ClientAssertionSigner`` or a function) or
         ``client_attestation`` instead; one method only.
+
+        ``authorization_details`` (RFC 9396 §6.2) asks for a subset of the
+        granted details: ``[]`` for none; without it the token carries the
+        whole grant. The answer's ``authorization_details`` is what was issued.
         """
         data: Dict[str, str] = {
             "grant_type": "authorization_code",
@@ -454,6 +490,7 @@ class AuthResource:
         apply = self._key_based_auth(data, client_id, client_secret, client_assertion, client_attestation)
         if code_verifier:
             data["code_verifier"] = code_verifier
+        _add_subset(data, authorization_details)
         return self._token_request(data, dpop=dpop, apply=apply)
 
     def refresh_token(
@@ -466,10 +503,14 @@ class AuthResource:
         dpop: Optional["DpopProofSigner"] = None,
         client_assertion: Optional[ClientAssertion] = None,
         client_attestation: Optional[Any] = None,
+        authorization_details: Optional[AuthorizationDetails] = None,
     ) -> Dict[str, Any]:
         """Refresh an access token. ``dpop`` binds the new token to that key.
 
-        Client authentication as for :meth:`exchange_code`.
+        Client authentication as for :meth:`exchange_code`. A refresh keeps
+        the granted ``authorization_details``; ``authorization_details`` asks
+        for a subset (``[]`` for none). A wider request is refused by
+        LumoAuth with ``invalid_authorization_details``.
         """
         data: Dict[str, str] = {
             "grant_type": "refresh_token",
@@ -479,6 +520,7 @@ class AuthResource:
         apply = self._key_based_auth(data, client_id, client_secret, client_assertion, client_attestation)
         if scopes:
             data["scope"] = " ".join(scopes)
+        _add_subset(data, authorization_details)
         return self._token_request(data, dpop=dpop, apply=apply)
 
     def client_credentials(
@@ -696,6 +738,7 @@ class AuthResource:
         client_assertion: Optional[ClientAssertion] = None,
         client_attestation: Optional[Any] = None,
         client_auth_method: str = "client_secret_basic",
+        authorization_details: Optional[AuthorizationDetails] = None,
     ) -> DeviceAuthorization:
         """Start a device sign-in (RFC 8628): a CLI, a TV, an agent on a host without a browser.
 
@@ -726,6 +769,8 @@ class AuthResource:
             data["scope"] = scope_value
         if resource:
             data["resource"] = resource
+        if authorization_details is not None:
+            data["authorization_details"] = authorization_details_param(authorization_details)
         answer = self._http.call("oauth.deviceAuthorization", auth=False, prepare=_per_attempt(data, build))
         if not isinstance(answer, dict) or not all(
             isinstance(answer.get(k), str) and answer.get(k) for k in ("device_code", "user_code", "verification_uri")
@@ -758,6 +803,7 @@ class AuthResource:
         cancel: Optional["threading.Event"] = None,
         sleep: Optional[Callable[[float], None]] = None,
         clock: Optional[Callable[[], float]] = None,
+        authorization_details: Optional[AuthorizationDetails] = None,
     ) -> Dict[str, Any]:
         """Poll the token endpoint until the user approved the device sign-in.
 
@@ -798,8 +844,10 @@ class AuthResource:
             method=client_auth_method,
             repeated=True,
         )
+        grant = {"grant_type": DEVICE_CODE_GRANT, "device_code": code}
+        _add_subset(grant, authorization_details)
         return self._poll_token(
-            {"grant_type": DEVICE_CODE_GRANT, "device_code": code},
+            grant,
             build,
             interval=interval,
             expires_in=expires_in,
@@ -827,6 +875,7 @@ class AuthResource:
         client_assertion: Optional[ClientAssertion] = None,
         client_attestation: Optional[Any] = None,
         client_auth_method: str = "client_secret_basic",
+        authorization_details: Optional[AuthorizationDetails] = None,
     ) -> BackchannelAuthorization:
         """Ask a user to approve a sign-in on their own device (OpenID CIBA, poll mode).
 
@@ -880,6 +929,8 @@ class AuthResource:
             data["requested_expiry"] = str(requested_expiry)
         if acr_values:
             data["acr_values"] = acr_values
+        if authorization_details is not None:
+            data["authorization_details"] = authorization_details_param(authorization_details)
         answer = self._http.call("oauth.backchannelAuthorize", auth=False, prepare=_per_attempt(data, build))
         if not isinstance(answer, dict) or not isinstance(answer.get("auth_req_id"), str) or not answer["auth_req_id"]:
             raise LumoAuthValidationError("unexpected backchannel authentication response: no auth_req_id")
@@ -905,6 +956,7 @@ class AuthResource:
         cancel: Optional["threading.Event"] = None,
         sleep: Optional[Callable[[float], None]] = None,
         clock: Optional[Callable[[], float]] = None,
+        authorization_details: Optional[AuthorizationDetails] = None,
     ) -> Dict[str, Any]:
         """Poll the token endpoint until the user answered a CIBA request.
 
@@ -930,8 +982,10 @@ class AuthResource:
             method=client_auth_method,
             repeated=True,
         )
+        grant = {"grant_type": CIBA_GRANT, "auth_req_id": request_id}
+        _add_subset(grant, authorization_details)
         return self._poll_token(
-            {"grant_type": CIBA_GRANT, "auth_req_id": request_id},
+            grant,
             build,
             interval=interval,
             expires_in=expires_in,
@@ -980,6 +1034,7 @@ class AuthResource:
         kid: Optional[str] = None,
         client_id: Optional[str] = None,
         lifetime: int = 300,
+        authorization_details: Optional[AuthorizationDetails] = None,
     ) -> str:
         """Sign the authorization parameters as a request object (JAR, RFC 9101).
 
@@ -994,6 +1049,10 @@ class AuthResource:
         cid = client_id or self._client_id
         if not cid:
             raise LumoAuthConfigError("create_request_object() needs the client_id")
+        if authorization_details is not None:
+            if "authorization_details" in params:
+                raise LumoAuthValidationError("pass authorization_details in params or as the argument, not both")
+            params = {**params, "authorization_details": authorization_details}
         return create_request_object(
             params, key=key, client_id=cid, audience=self._http.issuer, alg=alg, kid=kid, lifetime=lifetime
         )

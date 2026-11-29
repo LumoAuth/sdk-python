@@ -56,7 +56,7 @@ dev = [
 
 [project.urls]
 Documentation = "https://docs.lumoauth.dev/agents/registry"
-Repository = "https://github.com/lumoauth/python"
+Repository = "https://github.com/LumoAuth/sdk-python"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/lumoauth"]
