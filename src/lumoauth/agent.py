@@ -12,9 +12,10 @@ import requests
 
 from lumoauth.capabilities import any_capability_covers
 from lumoauth.client import LumoAuth
-from lumoauth.errors import LumoAuthApiError, LumoAuthConfigError
+from lumoauth.errors import LumoAuthApiError, LumoAuthConfigError, LumoAuthValidationError
 from lumoauth.resources.agents import AgentMcpToolDecision, ConnectionToken
 from lumoauth.resources.approvals import ApprovalsResource
+from lumoauth.resources.auth import WorkloadGrant
 from lumoauth.resources.delegation import DelegationResource
 from lumoauth.resources.jit import JitResource
 from lumoauth.resources.mcp import McpResource, McpToken, validate_mcp_server_id
@@ -729,6 +730,97 @@ class LumoAuthAgent:
             credential.token_type,
         )
         return credential
+
+    # =========================================================================
+    # Workload Authorization Grant
+    # =========================================================================
+
+    def request_workload_grant(
+        self,
+        audience: str,
+        *,
+        scopes: list[str] | str | None = None,
+    ) -> WorkloadGrant:
+        """Ask LumoAuth for a grant that names this agent at another authorization server.
+
+        The organization lists that server under Agents › Agent platforms
+        and names the agents that get a grant for it. Present the grant at
+        the server's token endpoint to get an access token there::
+
+            grant = agent.request_workload_grant("https://auth.tickets.example")
+            token = agent.redeem_workload_grant(
+                grant,
+                "https://tickets.example/mcp",
+                token_endpoint="https://auth.tickets.example/oauth/token",
+            )
+
+        The agent signs in first when it holds no token. Use the token that
+        :meth:`authenticate` gets without ``scopes``: LumoAuth refuses a
+        scope-narrowed agent token here. A grant lives minutes and is used
+        once, so request one each time a token is needed.
+
+        Args:
+            audience: The issuer identifier of the other authorization
+                server, exactly as it is listed (a trailing slash counts).
+            scopes: Some of the scopes listed for that server. Without it
+                the grant carries all of them.
+
+        Raises:
+            LumoAuthValidationError: An empty *audience*.
+            LumoAuthApiError: LumoAuth refused (``invalid_target``,
+                ``invalid_scope``, ``invalid_grant``, ``budget_exceeded``).
+            LumoAuthConfigError: The agent could not authenticate.
+        """
+        if not isinstance(audience, str) or not audience:
+            raise LumoAuthValidationError(
+                "audience is required: the issuer identifier of the authorization server"
+            )
+        if not self.ensure_authenticated() or not self._access_token:
+            raise LumoAuthConfigError("Agent authentication failed; see the log")
+        logger.info("Requesting a Workload Authorization Grant for %s", audience)
+        return self._client.auth.request_workload_grant(
+            self._access_token,
+            audience,
+            scopes=scopes,
+            # A DPoP-bound agent token is accepted only with a proof of its key.
+            dpop=self.dpop if self._token_type.lower() == "dpop" else None,
+        )
+
+    def redeem_workload_grant(
+        self,
+        assertion: WorkloadGrant | str,
+        resource: str,
+        *,
+        scopes: list[str] | str | None = None,
+        token_endpoint: str | None = None,
+    ) -> dict[str, Any]:
+        """Present a grant at a token endpoint and get an access token for *resource*.
+
+        The same call as :meth:`lumoauth.resources.auth.AuthResource.redeem_workload_grant`.
+        When the agent was created with ``dpop=``, the request carries a
+        DPoP proof and the issued token is bound to the agent's key (check
+        ``token_type`` in the answer, and send the token with
+        :meth:`dpop_headers` when it is ``"DPoP"``).
+
+        Args:
+            assertion: The grant from :meth:`request_workload_grant`.
+            resource: The one API or MCP server the token is for (RFC 8707).
+            scopes: Narrows what the authorization server would give.
+            token_endpoint: The token endpoint of the authorization server
+                the grant is for. Without it, the token endpoint of this
+                agent's own organization.
+
+        Returns:
+            The token response (``access_token``, ``token_type``,
+            ``expires_in``, ``scope``). Never a refresh token.
+        """
+        return self._client.auth.redeem_workload_grant(
+            assertion,
+            resource,
+            scopes=scopes,
+            dpop=self.dpop,
+            token_endpoint=token_endpoint,
+        )
 
     # =========================================================================
     # DPoP helpers (RFC 9449)

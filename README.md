@@ -52,6 +52,7 @@ if client.permissions.check("document.edit"):
   - [Just-in-Time permissions](#just-in-time-permissions)
   - [Delegation and token exchange](#delegation-and-token-exchange)
   - [MCP tokens](#mcp-tokens)
+  - [Workload Authorization Grant: tokens at another authorization server](#workload-authorization-grant-tokens-at-another-authorization-server)
   - [Private key JWT: sign in without a secret](#private-key-jwt-sign-in-without-a-secret)
   - [Workload attestation: sign in with the platform's token](#workload-attestation-sign-in-with-the-platforms-token)
   - [DPoP-bound tokens](#dpop-bound-tokens)
@@ -1762,6 +1763,72 @@ server id must name an active MCP server. Otherwise the call raises
 does the same on a `LumoAuth` client that holds an agent token or an
 `agk_` key.
 
+### Workload Authorization Grant: tokens at another authorization server
+
+An agent often needs a token from an authorization server that is not its own, for
+example the one in front of a partner's MCP server. With a
+[Workload Authorization Grant](https://docs.lumoauth.dev/agents/workload-authorization-grant)
+the agent needs no client registration and no secret there. LumoAuth signs a
+short statement that names the agent, the grant. The other authorization server
+trusts your organization and gives the agent an access token for the grant.
+
+The agent makes two calls:
+
+```python
+agent = LumoAuthAgent()
+
+# 1. Ask LumoAuth for a grant for that authorization server
+grant = agent.request_workload_grant("https://auth.tickets.example")
+
+# 2. Present the grant there and get an access token for one resource
+token = agent.redeem_workload_grant(
+    grant,
+    "https://tickets.example/mcp",
+    token_endpoint="https://auth.tickets.example/oauth/token",
+)
+access_token = token["access_token"]
+```
+
+Before the first call works, an administrator does two things in the portal under
+**AI Agents → Agents → Agent platforms**: lists the authorization server with the agents that
+get a grant for it, and switches **Issue grants for your own agents** on.
+
+The first argument of `request_workload_grant()` is the issuer identifier of the
+other authorization server. Pass it exactly as it is listed in the portal. A
+trailing slash counts. `scopes=` asks for some of the scopes that are listed for
+that server. Without it the grant carries all of them. The call returns a
+`WorkloadGrant` with `grant`, `expires_in`, `scope` and `audience`.
+
+`redeem_workload_grant()` sends the grant with one `resource`, the API or MCP
+server that the token is for. The grant is the only credential of this call. The
+SDK sends no client ID, no secret and no API key with it. `token_endpoint` is the
+token endpoint of the other authorization server, an absolute `https` URL. Without
+it the grant goes to the token endpoint of your own organization.
+
+A grant is valid for a few minutes and works once. The answer never holds a
+refresh token. When the access token expires, request a new grant and redeem it.
+
+Three things to know:
+
+- Use the agent's normal token. LumoAuth refuses a grant request that comes with a
+  scope-narrowed agent token (`authenticate(scopes=[...])`).
+- An agent that was created with `dpop=True` sends a DPoP proof with both calls, and
+  the access token is bound to the agent's key when the other server supports DPoP.
+  Check `token["token_type"]` and send the token with `agent.dpop_headers()` when it
+  is `"DPoP"`.
+- LumoAuth answers `invalid_target` when the authorization server is not listed or
+  the agent is not named for it, and `invalid_scope` for a scope that is not listed.
+  Both raise `LumoAuthApiError` with that `code`.
+
+On a plain client the same calls are `client.auth.request_workload_grant(subject_token, audience)`,
+which takes the agent's access token, and `client.auth.redeem_workload_grant(grant, resource)`.
+
+**Your organization as the authorization server.** When your organization accepts the
+agents of another platform (the platform is registered under **AI Agents → Agents → Agent platforms**),
+an agent of that platform redeems its grant at your token endpoint. With this SDK that is
+`client.auth.redeem_workload_grant(grant, resource)` on a client that is configured for
+your organization, without `token_endpoint`.
+
 ### Private key JWT: sign in without a secret
 
 An agent registered with the **Private key JWT** identity type has no client
@@ -2781,6 +2848,14 @@ They are skipped when neither exists.
 
 ### Unreleased
 
+- Workload Authorization Grant: `agent.request_workload_grant(audience)` asks
+  LumoAuth for a grant that names the agent at another authorization server, and
+  `agent.redeem_workload_grant(grant, resource, token_endpoint=...)` presents it
+  there for an access token. The same calls are on `client.auth`
+  (`request_workload_grant`, `redeem_workload_grant`). New type `WorkloadGrant`
+  and constants `WORKLOAD_GRANT_TOKEN_TYPE`, `WORKLOAD_GRANT_ASSERTION_TYPE`,
+  `WORKLOAD_GRANT_PROFILE` and `JWT_BEARER_GRANT` in `lumoauth.resources.auth`.
+  See [Workload Authorization Grant](#workload-authorization-grant-tokens-at-another-authorization-server).
 - FastAPI: `/auth/logout` now follows a rule against sign-out from another
   site (logout CSRF). A GET signs out at once only with `Sec-Fetch-Site`
   `same-origin` or `none`; any other GET gets a confirmation page with a

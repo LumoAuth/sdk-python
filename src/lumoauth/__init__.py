@@ -97,6 +97,7 @@ from lumoauth.resources.auth import (
     DeviceAuthorization,
     PushedAuthorizationRequest,
     TokenIntrospection,
+    WorkloadGrant,
 )
 from lumoauth.resources.mcp import McpToken, McpToolDecision
 from lumoauth.resources.poppy import (
@@ -137,6 +138,7 @@ __all__ = [
     "ApprovalResult",
     "McpToolDecision",
     "McpToken",
+    "WorkloadGrant",
     "AgentMcpToolDecision",
     "WorkloadAttestation",
     "ConnectionToken",

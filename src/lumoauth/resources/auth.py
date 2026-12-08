@@ -9,7 +9,7 @@ import logging
 import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 from lumoauth._http import HttpClient
 from lumoauth.authorization_details import (
@@ -100,6 +100,15 @@ def _scope_value(scope: Union[str, Sequence[str], None]) -> Optional[str]:
         return None
     values = scope.split() if isinstance(scope, str) else [str(s) for s in scope if s]
     return " ".join(values) or None
+
+
+def _grant_scope(scopes: Union[str, Sequence[str], None]) -> Optional[str]:
+    """Scopes of a grant call as one value, in the caller's order."""
+    if scopes is None:
+        return None
+    if isinstance(scopes, str):
+        return scopes or None
+    return " ".join(str(s) for s in scopes if s) or None
 
 
 @dataclass(frozen=True)
@@ -262,6 +271,77 @@ ACCESS_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:access_token"
 JWT_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:jwt"
 ID_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:id_token"
 REFRESH_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:refresh_token"
+
+# Workload Authorization Grant (draft-carleton-workload-authz-grant-02;
+# sdk-contract/vectors/workload-grant.json). WORKLOAD_GRANT_TOKEN_TYPE is the
+# requested_token_type that asks LumoAuth for a grant, and the
+# issued_token_type of the answer; it is never a subject or actor token type.
+# JWT_BEARER_GRANT is the grant_type that presents a grant at a token
+# endpoint. WORKLOAD_GRANT_ASSERTION_TYPE is the grant's `typ` header, and
+# WORKLOAD_GRANT_PROFILE the value that an authorization server lists in
+# authorization_grant_profiles_supported when it accepts grants.
+JWT_BEARER_GRANT = "urn:ietf:params:oauth:grant-type:jwt-bearer"
+WORKLOAD_GRANT_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:wag"
+WORKLOAD_GRANT_ASSERTION_TYPE = "oauth-wag+jwt"
+WORKLOAD_GRANT_PROFILE = "urn:ietf:params:oauth:grant-profile:wag"
+
+_LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
+
+
+@dataclass(frozen=True)
+class WorkloadGrant:
+    """Answer of :meth:`AuthResource.request_workload_grant`.
+
+    ``grant`` is the signed statement (a JWT with ``typ`` ``oauth-wag+jwt``)
+    that names the agent at one authorization server. It is not an access
+    token: present it at that server's token endpoint
+    (:meth:`AuthResource.redeem_workload_grant`). It lives minutes and can be
+    used once. ``scope`` is what LumoAuth asserted in it, when the
+    organization lists scopes for that server; ``audience`` is the
+    authorization server it was requested for.
+    """
+
+    grant: str = field(repr=False)
+    expires_in: Optional[int] = None
+    scope: Optional[str] = None
+    audience: str = ""
+
+
+def _external_token_endpoint(url: Any) -> str:
+    """Check a token endpoint that the caller names for a grant.
+
+    A grant is a credential, so it goes only to an absolute https URL
+    (http for localhost, 127.0.0.1 and [::1]) without a fragment, without
+    user information and without white space or control characters.
+    """
+    refusal = LumoAuthValidationError(
+        "token_endpoint must be an absolute https:// URL, written with a lower-case "
+        "scheme, without a fragment and without user information "
+        "(http:// only for localhost, 127.0.0.1 and [::1])"
+    )
+    # urlsplit() drops some of these characters by itself, so look first.
+    if not isinstance(url, str) or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in url):
+        raise refusal
+    # The scheme in lower case: the HTTP layer takes any other text for a
+    # path of the organization's own host.
+    if not url.startswith(("https://", "http://")):
+        raise refusal
+    try:
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower()
+    except ValueError:
+        raise refusal from None
+    scheme = parts.scheme.lower()
+    if (
+        not host
+        or scheme not in ("https", "http")
+        or (scheme == "http" and host not in _LOOPBACK_HOSTS)
+        or parts.fragment
+        or "#" in url
+        or "@" in parts.netloc
+    ):
+        raise refusal
+    return url
 
 
 class AuthResource:
@@ -646,6 +726,138 @@ class AuthResource:
             )
 
         return self._token_request(data, dpop=dpop, apply=apply)
+
+    def request_workload_grant(
+        self,
+        subject_token: str,
+        audience: str,
+        *,
+        scopes: Union[str, Sequence[str], None] = None,
+        subject_token_type: str = ACCESS_TOKEN_TYPE,
+        dpop: Optional["DpopProofSigner"] = None,
+    ) -> WorkloadGrant:
+        """Ask LumoAuth for a Workload Authorization Grant for an agent.
+
+        The organization is the agent's platform and LumoAuth its Workload
+        Identity Provider: the answer is a short-lived signed statement that
+        names the agent at one other authorization server. The agent presents
+        it there (:meth:`redeem_workload_grant`) and gets an access token
+        from that server.
+
+        ``subject_token`` is the agent's own access token: it is the
+        credential of this call, so no client authentication is sent.
+        ``audience`` is the issuer identifier of the other authorization
+        server, exactly as an administrator listed it under Agents › Agent
+        platforms (a trailing slash counts). ``scopes`` asks for some of the
+        scopes that the organization lists for that server; without it the
+        grant carries all of them.
+
+        Pass ``dpop`` when the agent's token is DPoP-bound.
+        :meth:`lumoauth.LumoAuthAgent.request_workload_grant` does all of
+        this with the agent's own token.
+
+        Raises:
+            LumoAuthValidationError: An empty token or audience, or an answer
+                that is not a grant.
+            LumoAuthApiError: LumoAuth refused: ``invalid_target`` (the
+                server is not listed, or the agent is not named for it),
+                ``invalid_scope``, ``invalid_grant``, ``budget_exceeded``.
+        """
+        if not isinstance(subject_token, str) or not subject_token:
+            raise LumoAuthValidationError("subject_token is required: the agent's own access token")
+        if not isinstance(audience, str) or not audience:
+            raise LumoAuthValidationError(
+                "audience is required: the issuer identifier of the authorization server"
+            )
+        data: Dict[str, str] = {
+            "grant_type": TOKEN_EXCHANGE_GRANT,
+            "requested_token_type": WORKLOAD_GRANT_TOKEN_TYPE,
+            "audience": audience,
+            "subject_token": subject_token,
+            "subject_token_type": subject_token_type,
+        }
+        scope = _grant_scope(scopes)
+        if scope:
+            data["scope"] = scope
+        answer = self._token_request(data, dpop=dpop)
+        grant = answer.get("access_token") if isinstance(answer, dict) else None
+        if (
+            not isinstance(grant, str)
+            or not grant
+            or answer.get("issued_token_type") != WORKLOAD_GRANT_TOKEN_TYPE
+        ):
+            raise LumoAuthValidationError(
+                "unexpected answer to a Workload Authorization Grant request: "
+                "no grant of type " + WORKLOAD_GRANT_TOKEN_TYPE
+            )
+        expires_in = answer.get("expires_in")
+        return WorkloadGrant(
+            grant=grant,
+            expires_in=int(expires_in) if isinstance(expires_in, (int, float)) and not isinstance(expires_in, bool) else None,
+            scope=answer.get("scope") if isinstance(answer.get("scope"), str) else None,
+            audience=audience,
+        )
+
+    def redeem_workload_grant(
+        self,
+        assertion: Union[str, WorkloadGrant],
+        resource: str,
+        *,
+        scopes: Union[str, Sequence[str], None] = None,
+        dpop: Optional["DpopProofSigner"] = None,
+        token_endpoint: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Present a Workload Authorization Grant and get an access token.
+
+        ``assertion`` is the grant (the string, or the
+        :class:`WorkloadGrant` from :meth:`request_workload_grant`).
+        ``resource`` (RFC 8707) is the one API or MCP server that the token
+        is for. ``scopes`` narrows what the authorization server would give.
+
+        Without ``token_endpoint`` the grant goes to the token endpoint of
+        the organization this client is configured for: use that when the
+        organization registered the agent's platform. With ``token_endpoint``
+        it goes to that URL: the token endpoint of the authorization server
+        the grant was requested for (absolute ``https``).
+
+        The grant is the only credential of this call. No client
+        authentication, API key or bearer token is sent. ``dpop`` binds the
+        issued token to the signer's key. A grant can be used once, and the
+        answer never holds a refresh token: request a new grant when the
+        access token expires.
+
+        Raises:
+            LumoAuthValidationError: An empty grant or resource, or a
+                ``token_endpoint`` that is not an acceptable URL.
+            LumoAuthApiError: The authorization server refused the grant.
+        """
+        grant = assertion.grant if isinstance(assertion, WorkloadGrant) else assertion
+        if not isinstance(grant, str) or not grant:
+            raise LumoAuthValidationError("assertion is required: the Workload Authorization Grant")
+        if not isinstance(resource, str) or not resource:
+            raise LumoAuthValidationError(
+                "resource is required: the one API or MCP server the token is for"
+            )
+        data: Dict[str, str] = {
+            "grant_type": JWT_BEARER_GRANT,
+            "assertion": grant,
+            "resource": resource,
+        }
+        scope = _grant_scope(scopes)
+        if scope:
+            data["scope"] = scope
+        if token_endpoint is None:
+            return self._token_request(data, dpop=dpop)
+        # Another authorization server: this URL and no other (a redirect is
+        # an error, not a second request with the grant).
+        return self._http.request(
+            "POST",
+            _external_token_endpoint(token_endpoint),
+            data=data,
+            auth=False,
+            dpop=dpop,
+            allow_redirects=False,
+        )
 
     def revoke(
         self,
