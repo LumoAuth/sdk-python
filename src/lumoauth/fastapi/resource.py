@@ -6,7 +6,10 @@ header, verifies the token locally with :mod:`lumoauth.verify` (signature
 against the organization JWKS, ``iss``, ``aud`` = your resource URI,
 ``exp``/``nbf``, no test tokens) and, when the token is DPoP-bound, checks
 the ``DPoP`` proof of the request. It answers 401 with a
-``WWW-Authenticate`` challenge, or 403 ``insufficient_scope``::
+``WWW-Authenticate`` challenge, or 403 ``insufficient_scope``. While
+LumoAuth's signing keys cannot be read, no token is accepted: the answer is
+503 ``temporarily_unavailable``, and the cause is in the ``lumoauth.fastapi``
+log::
 
     from fastapi import Depends, FastAPI
     from lumoauth.fastapi import require_access_token, AccessTokenClaims
@@ -24,6 +27,7 @@ the ``DPoP`` proof of the request. It answers 401 with a
 
 from __future__ import annotations
 
+import logging
 from typing import Any, Awaitable, Callable, Mapping, Optional
 
 from lumoauth.errors import LumoAuthTokenError
@@ -41,6 +45,8 @@ except ImportError as exc:  # pragma: no cover
         "lumoauth.fastapi requires `fastapi` to be installed. "
         "Add `fastapi` to your dependencies (e.g. `pip install fastapi`)."
     ) from exc
+
+logger = logging.getLogger("lumoauth.fastapi")
 
 __all__ = ["require_access_token", "parse_authorization", "AccessTokenClaims"]
 
@@ -130,6 +136,16 @@ def require_access_token(
         try:
             claims = token_verifier.verify(token, dpop=dpop)
         except LumoAuthTokenError as exc:
+            if exc.code == "TOKEN_KEYS_UNAVAILABLE":
+                logger.warning("An access token could not be checked: %s", exc.message)
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail={
+                        "error": "temporarily_unavailable",
+                        "error_description": "The access token cannot be checked right now.",
+                    },
+                    headers={"Cache-Control": "no-store"},
+                ) from exc
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail={"error": exc.error, "error_description": exc.message, "code": exc.code},

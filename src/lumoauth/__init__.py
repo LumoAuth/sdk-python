@@ -88,6 +88,7 @@ from lumoauth.errors import (
     LumoAuthTokenError,
     LumoAuthValidationError,
 )
+from lumoauth.id_token import IdTokenClaims, IdTokenVerifier, verify_id_token
 from lumoauth.jarm import AuthorizationResponse, AuthorizationResponseVerifier, verify_authorization_response
 from lumoauth.jit import JITContext
 from lumoauth.resources.agents import AgentMcpToolDecision, ConnectionToken, WorkloadAttestation
@@ -151,6 +152,9 @@ __all__ = [
     "AuthorizationResponse",
     "AuthorizationResponseVerifier",
     "verify_authorization_response",
+    "IdTokenClaims",
+    "IdTokenVerifier",
+    "verify_id_token",
     "PushedAuthorizationRequest",
     # Personal Agent Protocol: Session verification
     "PoppyVerification",

@@ -854,6 +854,35 @@ A FAPI 2.0 application authenticates with its key, not a secret, and its
 tokens are DPoP-bound. `exchange_code()` and `refresh_token()` therefore take
 `client_assertion` and `client_attestation` too.
 
+### Verify an ID token
+
+The ID token says who signed in to your application. Send a random `nonce` with
+the sign-in, keep it in the session, and verify the token before you read it:
+
+```python
+url = client.auth.authorization_url(redirect_uri=redirect_uri, state=state,
+                                    extra={"nonce": nonce})
+...
+who = client.auth.verify_id_token(tokens["id_token"], nonce=session["nonce"])
+who.sub, who.claims.get("email")
+```
+
+`verify_id_token()` checks the signature against the organization's keys (read
+through its discovery document and cached), `alg` (RS*, PS* and ES* only), `typ`,
+`iss`, `aud` (your client ID), `azp`, `exp`, `iat` and `sub` with 60 seconds of
+leeway, and the `nonce` when you pass it. An access token or a logout token is
+refused. It returns `IdTokenClaims` (`sub`, `iss`, `aud`, `exp`, `iat`, `nonce`,
+`azp`, `auth_time`, `acr`, `amr`, `sid`, and every claim in `claims`). A refused
+token raises `LumoAuthTokenError` with one of these codes: `ID_TOKEN_MALFORMED`,
+`ID_TOKEN_WRONG_TYPE`, `ID_TOKEN_BAD_ALG`, `ID_TOKEN_BAD_SIGNATURE`,
+`ID_TOKEN_WRONG_ISSUER`, `ID_TOKEN_WRONG_AUDIENCE`, `ID_TOKEN_WRONG_AZP`,
+`ID_TOKEN_MISSING_CLAIM`, `ID_TOKEN_EXPIRED`, `ID_TOKEN_NOT_YET_VALID`,
+`ID_TOKEN_NONCE_MISMATCH`, `TOKEN_UNKNOWN_KEY` or `TOKEN_KEYS_UNAVAILABLE` (the
+keys cannot be read now: try again later, the token is not refused).
+Outside a client, use `lumoauth.IdTokenVerifier` or
+`lumoauth.verify_id_token(token, client_id=…, issuer=…)`. Needs `cryptography`
+(`pip install "lumoauth[verify]"`).
+
 ### Client attestation
 
 With attestation-based client authentication (`attest_jwt_client_auth`),
@@ -953,9 +982,9 @@ default `/` is made absolute with the address of the request, so with the app
 on `http://localhost:8000` you register `http://localhost:8000/`. When the
 address is not registered, the user stays on LumoAuth's signed-out page. Keep
 `openid` in `scope`: without an ID token LumoAuth asks the user to confirm the
-sign-out. To clear only the local session and leave the LumoAuth session open,
-pass `end_session_on_logout=False`. The next sign-in then completes without
-the sign-in page.
+sign-out. To sign the user out of your app only and leave the LumoAuth session
+open, pass `end_session_on_logout=False`. The next sign-in then completes
+without the sign-in page. The refresh token is revoked in both cases.
 
 For your own sign-out route, `client.auth.end_session_url(id_token_hint=…,
 post_logout_redirect_uri=…, state=…)` builds the same address.
@@ -2030,7 +2059,8 @@ cache. The module-level function keeps one verifier per issuer and resource.
 **FastAPI.** `require_access_token()` does all of this as a dependency. It
 reads the `Authorization` and `DPoP` headers, answers 401 with a
 `WWW-Authenticate` challenge or 403 `insufficient_scope`, and returns the
-claims:
+claims. While LumoAuth's signing keys cannot be read it accepts no token and
+answers 503 `temporarily_unavailable`; the cause is in the `lumoauth.fastapi` log:
 
 ```python
 from fastapi import Depends, FastAPI
@@ -2509,6 +2539,7 @@ LumoAuth(*, api_key=None, base_url=None, org_id=None, token_provider=None,
 | `client_attestation_headers(attestation, instance_key, *, alg=None, challenge=None, client_id=None)` | The `OAuth-Client-Attestation` and `OAuth-Client-Attestation-PoP` headers for one request (a new proof for the issuer). Needs `cryptography` | none (no request) |
 | `create_request_object(params, *, key, alg=None, kid=None, client_id=None, lifetime=300)` | Signs a JAR request object (`typ` `oauth-authz-req+jwt`, `aud` = the issuer); send it as `request` to `push_authorization_request`. Needs `cryptography` | none (no request) |
 | `verify_authorization_response(response, *, client_id=None, expected_state=None, now=None)` | Verifies a JARM `response` (signature, `alg`, `iss`, `aud`, `exp`, `state`); returns `AuthorizationResponse` (`code`, `state`, `iss`, `error`, `error_description`, `params`, `claims`, `ok`); raises `LumoAuthTokenError` (`RESPONSE_*`) | none (reads the organization's keys) |
+| `verify_id_token(token, *, client_id=None, nonce=None, now=None)` | Verifies the ID token of a sign-in; returns `IdTokenClaims`; raises `LumoAuthTokenError` (`ID_TOKEN_*`) | none (reads the organization's keys) |
 | `end_session_url(*, id_token_hint=None, post_logout_redirect_uri=None, state=None)` | Builds the OpenID Connect end-session URL (RP-initiated logout). Send the browser there to end the LumoAuth session | none (no request) |
 | `userinfo(access_token=None, *, dpop=None)` | OpenID Connect UserInfo; with `dpop` the token goes out with the DPoP scheme and a proof | bearer or DPoP token |
 
@@ -2774,7 +2805,7 @@ a query string.
 | `lumo.end_session_url(*, id_token_hint=None, post_logout_redirect_uri=None, state=None)` | The end-session URL of the organization |
 | `get_current_user(request)` | Dependency that returns `User` or `None` |
 | `require_auth(scopes=None)` | Dependency factory that answers 401 or 403 |
-| `require_access_token(*, issuer=None, resource, scopes=None, require_dpop=False, verifier=None, jwks=None, fetch=None, clock_skew=60, replay_cache=None, request_url=None, custom_domain=None)` | Dependency factory for resource servers: verifies the incoming LumoAuth token (and its DPoP proof) and returns `AccessTokenClaims`; answers 401 with `WWW-Authenticate` or 403 `insufficient_scope` |
+| `require_access_token(*, issuer=None, resource, scopes=None, require_dpop=False, verifier=None, jwks=None, fetch=None, clock_skew=60, replay_cache=None, request_url=None, custom_domain=None)` | Dependency factory for resource servers: verifies the incoming LumoAuth token (and its DPoP proof) and returns `AccessTokenClaims`; answers 401 with `WWW-Authenticate`, 403 `insufficient_scope`, or 503 while LumoAuth's signing keys cannot be read |
 | `parse_authorization(value)` | Splits an `Authorization` header into `("Bearer" or "DPoP", token)` |
 | `User` | Pydantic model of the signed-in user |
 | `LumoAuthPoppy(client, *, public_origin)` | Helper for routes that personal agents call. `client` is a `LumoAuth` client with `client_id` and `client_secret`; a missing `public_origin` raises `LumoAuthConfigError` |
@@ -2848,6 +2879,25 @@ They are skipped when neither exists.
 
 ### Unreleased
 
+- **Security:** `return_to` of the FastAPI login route is refused when it contains a
+  backslash, a tab or a line break. A browser reads such a path as the address of another
+  site, so a link to your login route could send the person there after the sign-in.
+- **Security:** FastAPI sign-out with `end_session_on_logout=False` revokes the
+  refresh token, and with it the access tokens of the sign-in. Before, it only
+  cleared the local session, and the tokens stayed valid until they expired.
+- New `client.auth.verify_id_token(token, *, client_id=None, nonce=None)`, with
+  `IdTokenVerifier` and `verify_id_token()` in `lumoauth.id_token` (also exported
+  from `lumoauth`). It checks the signature, the algorithm, `iss`, `aud`, `azp`,
+  `exp`, `iat`, `sub` and the `nonce`, refuses an access token or a logout token,
+  and returns `IdTokenClaims`. See [Verify an ID token](#verify-an-id-token).
+- Fixed: `require_access_token()` (FastAPI) answers 503 `temporarily_unavailable`
+  when LumoAuth's signing keys cannot be read. It answered 401, with the address
+  and the network error in the body. No token is accepted meanwhile, and the
+  cause is in the `lumoauth.fastapi` log. `LumoAuthTokenError.www_authenticate`
+  no longer holds that cause either.
+- Fixed: `JITContext` and `DelegationChain` work with an agent whose tokens are
+  DPoP-bound (`LumoAuthAgent(dpop=...)`). They sent these tokens without a proof,
+  so LumoAuth refused each call. `client.delegation.exchange()` takes `dpop=`.
 - Workload Authorization Grant: `agent.request_workload_grant(audience)` asks
   LumoAuth for a grant that names the agent at another authorization server, and
   `agent.redeem_workload_grant(grant, resource, token_endpoint=...)` presents it

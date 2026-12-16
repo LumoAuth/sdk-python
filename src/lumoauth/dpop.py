@@ -38,6 +38,7 @@ from lumoauth._jose import (
     public_jwk,
     require_cryptography,
     sign,
+    split_jws,
 )
 from lumoauth.errors import LumoAuthValidationError
 
@@ -73,6 +74,25 @@ def nonce_origin(url: str) -> str:
 def access_token_hash(access_token: str) -> str:
     """The ``ath`` claim: base64url(SHA-256(access_token))."""
     return b64url_encode(hashlib.sha256(access_token.encode("ascii")).digest())
+
+
+def signer_for_token(agent: Any, token: Optional[str]) -> Optional["DpopProofSigner"]:
+    """The signer of *agent* when *token* is bound to a DPoP key, else ``None``.
+
+    *agent* is any object that the SDK takes as an agent; one without a
+    ``dpop`` signer sends bearer tokens. The claims are read without a check
+    of the signature: this only picks the authorization scheme.
+    """
+    signer = getattr(agent, "dpop", None)
+    if signer is None or not token:
+        return None
+    if token == agent.access_token and str(getattr(agent, "token_type", "")).lower() == "dpop":
+        return signer
+    try:
+        cnf = split_jws(token)[1].get("cnf")
+    except LumoAuthValidationError:
+        return None
+    return signer if isinstance(cnf, dict) and cnf.get("jkt") else None
 
 
 def _header(headers: Mapping[str, str], name: str) -> Optional[str]:

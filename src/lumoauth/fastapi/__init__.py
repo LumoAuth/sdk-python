@@ -44,9 +44,9 @@ With ``client_assertion=`` (a ``ClientAssertionSigner``), ``request_object_key=`
 and ``dpop=`` the router runs a FAPI 2.0 sign-in, and ``Depends(lumo.api_client)``
 calls your APIs with the user's DPoP-bound token.
 
-``/logout`` clears the local session and ends the LumoAuth session through
-the end-session endpoint (pass ``end_session_on_logout=False`` to clear only
-the local session). To call an API with the user's access token, refreshed
+``/logout`` clears the local session, revokes the refresh token and ends the
+LumoAuth session through the end-session endpoint (pass
+``end_session_on_logout=False`` to keep the LumoAuth session). To call an API with the user's access token, refreshed
 when it expires, create the configuration yourself::
 
     lumo = LumoAuthFastAPI(base_url=..., organization=..., client_id=..., client_secret=...)

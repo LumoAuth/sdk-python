@@ -28,6 +28,7 @@ from lumoauth.errors import (
 if TYPE_CHECKING:  # pragma: no cover
     import threading
 
+    from lumoauth.id_token import IdTokenClaims
     from lumoauth.jarm import AuthorizationResponse
 
     from lumoauth.client_assertion import ClientAssertionSigner
@@ -365,6 +366,7 @@ class AuthResource:
         self._client_secret = client_secret or None
         # One JARM verifier (and key cache) per client ID.
         self._jarm_verifiers: Dict[str, Any] = {}
+        self._id_token_verifiers: Dict[str, Any] = {}
 
     def __repr__(self) -> str:  # never shows the secret
         return f"AuthResource(client_id={self._client_id!r})"
@@ -1310,6 +1312,45 @@ class AuthResource:
             )
             verifiers[cid] = verifier
         return verifier.verify(response, expected_state=expected_state, now=now)
+
+    def verify_id_token(
+        self,
+        token: str,
+        *,
+        client_id: Optional[str] = None,
+        nonce: Optional[str] = None,
+        now: Optional[float] = None,
+    ) -> "IdTokenClaims":
+        """Verify the ``id_token`` of a sign-in and return its claims.
+
+        Checks the signature against the organization's keys (read through
+        its discovery document and cached per client), ``alg`` (never
+        ``none`` or HMAC), ``typ``, ``iss`` = this client's issuer, ``aud`` =
+        ``client_id`` (default: the configured client), ``azp``, ``exp``,
+        ``iat``, ``sub`` and, when given, ``nonce``: pass the value that you
+        sent with the sign-in. Returns
+        :class:`~lumoauth.id_token.IdTokenClaims`. Needs ``cryptography``.
+
+        Raises:
+            LumoAuthTokenError: The token is not acceptable (``ID_TOKEN_*``
+                codes, or ``TOKEN_KEYS_UNAVAILABLE`` when the keys cannot be
+                read).
+        """
+        from lumoauth.id_token import IdTokenVerifier
+
+        cid = client_id or self._client_id
+        if not cid:
+            raise LumoAuthConfigError("verify_id_token() needs the client_id (the aud)")
+        verifier = self._id_token_verifiers.get(cid)
+        if verifier is None:
+            verifier = IdTokenVerifier(
+                self._http.issuer,
+                client_id=cid,
+                verify_tls=self._http.verify_tls,
+                metadata_base=self._http.api_base,
+            )
+            self._id_token_verifiers[cid] = verifier
+        return verifier.verify(token, nonce=nonce, now=now)
 
     # ── Dynamic client registration (RFC 7591 / 7592) ─────────────────
 

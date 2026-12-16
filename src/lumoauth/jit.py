@@ -11,6 +11,7 @@ from typing import Any, Protocol, runtime_checkable
 import requests
 
 from lumoauth._http import HttpClient
+from lumoauth.dpop import signer_for_token
 from lumoauth.errors import LumoAuthApiError, LumoAuthConfigError
 from lumoauth.resources.auth import AuthResource
 from lumoauth.resources.jit import JitResource
@@ -82,6 +83,8 @@ class JITContext:
         Args:
             agent: Any object that exposes ``base_url``, ``org_id`` and an
                 ``access_token`` property (e.g. :class:`LumoAuthAgent`).
+                DPoP-bound tokens of an agent created with ``dpop=`` are
+                sent with the DPoP scheme and a proof.
             delegated_token: Optional on-behalf-of token (from
                 :meth:`delegate_on_behalf_of`).  When set, JIT requests
                 are made with this token instead of the agent's own.
@@ -121,10 +124,10 @@ class JITContext:
             raise LumoAuthConfigError(
                 "No access token available — authenticate first."
             )
+        # The HTTP client reads this right after the token: a bound token
+        # goes out with the DPoP scheme and a proof.
+        self._http.dpop = signer_for_token(self._agent, token)
         return token
-
-    def _headers(self) -> dict[str, str]:
-        return {"Authorization": f"Bearer {self._bearer()}"}
 
     # =========================================================================
     # Delegation (on-behalf-of)
@@ -144,9 +147,14 @@ class JITContext:
         """
         logger.info("Exchanging tokens for on-behalf-of delegation")
 
+        actor_token = self._agent.access_token or ""
         try:
             body = self._auth.token_exchange(
-                user_token, actor_token=self._agent.access_token or ""
+                user_token,
+                actor_token=actor_token,
+                # LumoAuth accepts a bound agent token only with a proof, and
+                # binds the delegated token to the same key.
+                dpop=signer_for_token(self._agent, actor_token),
             )
         except LumoAuthApiError as exc:
             logger.error("Delegation failed: HTTP %s — %s", exc.status_code, exc)
@@ -411,13 +419,15 @@ class JITContext:
             data: JSON body for POST/PUT.
             timeout: HTTP timeout.
         """
-        # First attempt with the base bearer token
+        # First attempt with the base token
+        token = self._bearer()
         resp = self._http.request(
             method,
             url,
             json=data,
             timeout=timeout,
-            headers=self._headers(),
+            bearer=token,
+            dpop=signer_for_token(self._agent, token),
             raw=True,
         )
 

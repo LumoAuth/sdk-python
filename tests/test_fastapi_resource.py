@@ -118,3 +118,31 @@ def test_dpop_bound_token_needs_a_matching_proof(client):
     r = client.post("/mcp", headers=signer.headers("POST", "http://testserver/other", token))
     assert r.status_code == 401
     assert r.json()["detail"]["code"] == "DPOP_INVALID"
+
+
+def test_unreadable_keys_answer_503_without_details(caplog):
+    """No token is accepted, and the cause is only in the log."""
+    from lumoauth.errors import LumoAuthNetworkError
+
+    cause = "Request to https://app.lumoauth.dev/orgs/acme failed: SSLCertVerificationError"
+
+    def fetch(url: str) -> Any:
+        raise LumoAuthNetworkError(cause)
+
+    app = FastAPI()
+    auth = require_access_token(issuer=ISSUER, resource=RESOURCE, fetch=fetch)
+
+    @app.post("/mcp")
+    def mcp(claims: AccessTokenClaims = Depends(auth)):
+        raise AssertionError("the route must not run")
+
+    client = TestClient(app)
+    with caplog.at_level("WARNING", logger="lumoauth.fastapi"):
+        r = client.post("/mcp", headers={"Authorization": f"Bearer {make_token()}"})
+    assert r.status_code == 503
+    assert r.json()["detail"] == {
+        "error": "temporarily_unavailable",
+        "error_description": "The access token cannot be checked right now.",
+    }
+    assert "WWW-Authenticate" not in r.headers
+    assert cause in caplog.text

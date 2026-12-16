@@ -154,14 +154,17 @@ def test_logout_survives_a_failed_revocation(fake_session: FakeSession):
     assert "__lumoauth" not in session.store
 
 
-def test_logout_can_clear_only_the_local_session(fake_session: FakeSession):
+def test_logout_can_keep_the_lumoauth_session(fake_session: FakeSession):
     session, client = _app(_config(end_session_on_logout=False, post_logout_redirect="/bye"))
     _sign_in(client, fake_session)
     # The ID token is not kept: nothing would use it.
     assert "id_token" not in session.store["__lumoauth"]["tokens"]
     r = client.get("/auth/logout", headers={"Sec-Fetch-Site": "same-origin"})
     assert (r.status_code, r.headers["location"]) == (302, "/bye")
-    assert fake_session.calls == []  # no revocation
+    # The refresh token is revoked all the same: the app dropped its only copy.
+    method, url, kw = fake_session.last
+    assert (method, url) == ("POST", ISSUER + "/oauth/revoke")
+    assert (kw["data"]["token"], kw["data"]["token_type_hint"]) == ("rt-1", "refresh_token")
     assert "__lumoauth" not in session.store
 
     # The router function takes the same option.
@@ -423,3 +426,13 @@ def test_login_accepts_a_local_http_resource(fake_session: FakeSession):
     r = client.get("/auth/login", params={"resource": "http://localhost:4116", "prompt": "login consent"})
     query = parse_qs(urlsplit(r.headers["location"]).query)
     assert query["resource"] == ["http://localhost:4116"] and query["prompt"] == ["login consent"]
+
+
+@pytest.mark.parametrize(
+    "value", ["//evil.com", "/\\evil.com", "/\t/evil.com", "/\n/evil.com", "https://evil.com", "evil.com", "", None]
+)
+def test_return_to_never_leads_to_another_site(value):
+    from lumoauth.fastapi.integration import _sanitize_return_to
+
+    assert _sanitize_return_to(value, "/") == "/"
+    assert _sanitize_return_to("/orders?tab=1", "/") == "/orders?tab=1"

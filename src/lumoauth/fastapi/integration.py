@@ -90,7 +90,8 @@ class LumoAuthFastAPI:
     ``organization`` is not needed.
 
     ``end_session_on_logout`` (default ``True``): the logout route also ends
-    the user's LumoAuth session. ``False`` clears only the local session.
+    the user's LumoAuth session. ``False`` signs the user out of this app only.
+    The refresh token is revoked with both values.
 
     The logout route follows the sign-out rule against logout CSRF: a GET
     signs out at once only when ``Sec-Fetch-Site`` is ``same-origin`` or
@@ -736,12 +737,15 @@ class LumoAuthFastAPI:
             tokens = _read_state(request).get("tokens") or {}
             # Wipe LumoAuth state but leave any unrelated session keys alone.
             _clear_state(request)
+            if tokens:
+                # Revoke the refresh token (this also revokes the access tokens
+                # issued with it), also when the LumoAuth session stays: the
+                # app has just dropped its only copy.
+                cfg._revoke(tokens)
             if not cfg.end_session_on_logout or not tokens:
                 return RedirectResponse(cfg.post_logout_redirect, status_code=302)
-            # Revoke the refresh token (this also revokes the access tokens
-            # issued with it), then end the LumoAuth session too. Otherwise the
-            # next sign-in completes at once, without the sign-in page.
-            cfg._revoke(tokens)
+            # End the LumoAuth session too. Otherwise the next sign-in
+            # completes at once, without the sign-in page.
             return RedirectResponse(
                 cfg.end_session_url(
                     id_token_hint=tokens.get("id_token"),
@@ -893,8 +897,8 @@ def lumo_auth_router(
     LumoAuth session and redirects to ``post_logout_redirect``. A relative
     ``post_logout_redirect`` is made absolute with the address of the
     request; register the result as a post-logout redirect URI of the
-    application. ``end_session_on_logout=False`` clears only the local
-    session.
+    application. ``end_session_on_logout=False`` keeps the LumoAuth session;
+    the refresh token is still revoked.
 
     ``use_par=True`` sends the authorization parameters by a pushed
     authorization request first (RFC 9126); the browser then carries only
@@ -1078,6 +1082,10 @@ def _sanitize_return_to(value: Optional[str], fallback: str) -> str:
     if not value or not isinstance(value, str):
         return fallback
     if not value.startswith("/") or value.startswith("//"):
+        return fallback
+    # Browsers read a backslash as a slash and drop tabs and line breaks, so
+    # "/\\evil.com" and "/<tab>/evil.com" both lead to evil.com.
+    if any(ch == "\\" or ch < " " or ch == "\x7f" for ch in value):
         return fallback
     return value
 

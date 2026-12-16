@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional, Protocol, Tuple, runtime_checkable
 import requests
 
 from lumoauth._http import HttpClient
+from lumoauth.dpop import DpopProofSigner, signer_for_token
 from lumoauth.errors import (
     LumoAuthApiError,
     LumoAuthPermissionDeniedError,
@@ -348,11 +349,13 @@ class DelegationChain:
 
         logger.info("Performing RFC 8693 token exchange (session=%s)", session_id)
 
+        actor_token = self._agent.access_token or ""
         body = self._exchange_tokens(
             subject_token=user.access_token,
-            actor_token=self._agent.access_token or "",
+            actor_token=actor_token,
             scopes=scopes,
             resource=resource,
+            dpop=signer_for_token(self._agent, actor_token),
             forbidden_message=(
                 "Token exchange forbidden — the agent may not be allowed to act on "
                 "behalf of users"
@@ -411,7 +414,8 @@ class DelegationChain:
             json=data,
             params=params,
             timeout=timeout,
-            headers={"Authorization": f"Bearer {token}"},
+            bearer=token,
+            dpop=signer_for_token(self._agent, token),
             raw=True,
         )
 
@@ -607,11 +611,12 @@ class DelegationChain:
         resource: Optional[str],
         forbidden_message: str,
         failed_prefix: str,
+        dpop: Optional[DpopProofSigner] = None,
     ) -> Dict[str, Any]:
         """Run a token exchange, translating errors to the legacy messages."""
         try:
             return self._resource.exchange(
-                subject_token, actor_token, scopes=scopes, resource=resource
+                subject_token, actor_token, scopes=scopes, resource=resource, dpop=dpop
             )
         except LumoAuthPermissionDeniedError as exc:
             error = exc.body if isinstance(exc.body, dict) else {}

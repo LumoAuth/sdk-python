@@ -167,6 +167,8 @@ class LumoAuthTokenError(LumoAuthValidationError):
     ``TOKEN_WRONG_AUDIENCE``, ``DPOP_REQUIRED``, ``DPOP_REPLAYED``, …), so a
     resource server can log or map it without parsing the message.
     ``www_authenticate`` is a ready-made challenge value for a 401 answer.
+    ``TOKEN_KEYS_UNAVAILABLE`` says nothing about the token: LumoAuth's signing
+    keys could not be read. Refuse the request with 503, and log the message.
     """
 
     def __init__(
@@ -184,7 +186,14 @@ class LumoAuthTokenError(LumoAuthValidationError):
 
     @property
     def www_authenticate(self) -> str:
-        description = self.message.replace('"', "'")
+        # The cause of a failed key fetch names LumoAuth's address and the
+        # transport error: it is for the log, never for the caller.
+        message = (
+            "the access token cannot be checked right now"
+            if self.code == "TOKEN_KEYS_UNAVAILABLE"
+            else self.message
+        )
+        description = message.replace('"', "'")
         return f'{self.scheme} error="{self.error}", error_description="{description}"'
 
 

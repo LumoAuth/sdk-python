@@ -10,10 +10,13 @@ from __future__ import annotations
 import base64
 import json
 import logging
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from lumoauth._http import HttpClient
 from lumoauth.resources.auth import AuthResource
+
+if TYPE_CHECKING:  # pragma: no cover
+    from lumoauth.dpop import DpopProofSigner
 
 logger = logging.getLogger("lumoauth.delegation")
 
@@ -98,15 +101,18 @@ class DelegationResource:
         scopes: Optional[List[str]] = None,
         *,
         resource: Optional[str] = None,
+        dpop: Optional["DpopProofSigner"] = None,
     ) -> Dict[str, Any]:
         """Combine subject (user) + actor (agent) tokens into a delegated token.
 
         Returns the full token response; the delegated JWT carries an ``act``
         claim recording the chain. ``resource`` (RFC 8707 https URL) becomes
         its ``aud``; without it the token is bound to the acting agent.
+        ``dpop`` is the signer of a DPoP-bound *actor_token*: the delegated
+        token is then bound to the same key.
         """
         return self._auth.token_exchange(
-            subject_token, actor_token=actor_token, scopes=scopes, resource=resource
+            subject_token, actor_token=actor_token, scopes=scopes, resource=resource, dpop=dpop
         )
 
     def revoke(
