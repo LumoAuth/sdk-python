@@ -11,7 +11,7 @@ Example::
     from lumoauth.fastapi import lumo_auth_router, get_current_user, User
 
     app = FastAPI()
-    app.add_middleware(SessionMiddleware, secret_key=os.environ["SESSION_SECRET"])
+    app.add_middleware(SessionMiddleware, secret_key=os.environ["LUMOAUTH_SECRET"])
     app.include_router(
         lumo_auth_router(
             base_url="https://app.lumoauth.dev",
@@ -62,8 +62,9 @@ token locally, including the DPoP binding::
 
     from lumoauth.fastapi import require_access_token, AccessTokenClaims
 
-    auth = require_access_token(issuer="https://app.lumoauth.dev/orgs/acme/api/v1",
-                                resource="https://mcp.example.com/mcp")
+    # The audience is the Resource URI of this API. LUMOAUTH_URL and
+    # LUMOAUTH_ORG_ID name the organization whose tokens it accepts.
+    auth = require_access_token(audience="https://mcp.example.com/mcp")
 
     @app.post("/mcp")
     def mcp(claims: AccessTokenClaims = Depends(auth)):

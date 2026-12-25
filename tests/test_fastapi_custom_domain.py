@@ -158,7 +158,7 @@ def test_require_access_token_accepts_only_the_custom_domain_issuer():
 
     r = client.post("/mcp", headers={"Authorization": f"Bearer {token(PLATFORM_ISSUER)}"})
     assert r.status_code == 401
-    assert r.json()["detail"]["code"] == "TOKEN_WRONG_ISSUER"
+    assert r.json()["detail"] == {"error": "invalid_token"}
 
 
 # ── Personal Agent Protocol helper ────────────────────────────────────

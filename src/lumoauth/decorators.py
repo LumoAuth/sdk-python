@@ -32,7 +32,8 @@ def require_capability(capability: str) -> Callable[[F], F]:
     def decorator(func: F) -> F:
         @wraps(func)
         def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
-            if not self.has_capability(capability):
+            # Only the boolean True runs the method. A failed check raises.
+            if self.has_capability(capability) is not True:
                 raise PermissionError(
                     f"Agent lacks required capability: {capability}. "
                     "Update the agent registration to include this capability."

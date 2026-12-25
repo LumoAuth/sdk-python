@@ -332,7 +332,8 @@ def test_an_unreachable_server_keeps_the_session(fake_session: FakeSession, monk
 
     monkeypatch.setattr(cfg.auth_resource(), "refresh_token", fail)
     r = client.get("/api/token")
-    assert r.status_code == 503 and r.json()["detail"]["error"] == "token_refresh_failed"
+    # The code of sdk-contract/vectors/upstream-failure.json (it was token_refresh_failed).
+    assert r.status_code == 503 and r.json()["detail"]["error"] == "temporarily_unavailable"
     assert session.store["__lumoauth"]["tokens"]["refresh_token"] == "rt-1"
 
 

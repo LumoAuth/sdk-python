@@ -183,7 +183,9 @@ def test_router_answers_502_when_the_push_is_refused(fake_session: FakeSession):
     )
     r = client.get("/auth/login")
     assert r.status_code == 502
-    assert r.json() == {"error": "invalid_request", "error_description": "redirect_uri not registered for this client"}
+    # A fixed text: LumoAuth's own code and message are for the log only.
+    assert r.json()["error"] == "server_error"
+    assert "redirect_uri" not in r.text and "invalid_request" not in r.text
     assert "flow" not in session.store.get("__lumoauth", {})
 
 

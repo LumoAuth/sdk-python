@@ -9,7 +9,10 @@ Mirrors the JS SDK's error hierarchy (same names and codes):
     │   │                                  code PERMISSION_DENIED; required_scopes)
     │   ├── LumoAuthNotFoundError         (404, code NOT_FOUND)
     │   └── LumoAuthRateLimitError        (429, code RATE_LIMITED)
-    │       └── LumoAuthBudgetExceededError (body code budget_exceeded, code BUDGET_EXCEEDED)
+    │       ├── LumoAuthBudgetExceededError (body code budget_exceeded, code BUDGET_EXCEEDED)
+    │       ├── LumoAuthLimitExceededError  (body code limit_exceeded; limit)
+    │       └── LumoAuthTooManyPendingApprovalsError (body code too_many_pending_approvals;
+    │                                        scope, max_pending, pending)
 
 A body code of sdk-contract/errors.json ``body_code_map`` chooses the class
 whatever the HTTP status is; ``status_code`` keeps the status.
@@ -33,9 +36,11 @@ multiply-inherit from the builtin they replaced:
 
 from __future__ import annotations
 
-from typing import Any, List, Optional
+from typing import Any, Dict, List, Optional
 
 __all__ = [
+    "LumoAuthLimitExceededError",
+    "LumoAuthTooManyPendingApprovalsError",
     "LumoAuthError",
     "LumoAuthApiError",
     "LumoAuthAuthenticationError",
@@ -63,7 +68,13 @@ class LumoAuthError(Exception):
 
 
 class LumoAuthApiError(LumoAuthError, RuntimeError):
-    """The server returned a non-2xx HTTP response."""
+    """The server returned a non-2xx HTTP response.
+
+    ``retry_after`` holds the seconds of the ``Retry-After`` header of a 429 or
+    5xx answer, and ``None`` when LumoAuth sent none.
+    """
+
+    retry_after: Optional[float] = None
 
     def __init__(
         self,
@@ -219,17 +230,31 @@ class LumoAuthNetworkError(LumoAuthError, ConnectionError):
 
 
 class LumoAuthApprovalDeniedError(LumoAuthError):
-    """A human approver denied the requested action."""
+    """The action was not approved, so it must not run.
 
-    def __init__(self, message: str = "Approval denied.") -> None:
+    Raised when a person denied the request, and when the answer has a status
+    that this SDK version does not know. ``result`` is the last
+    :class:`~lumoauth.ApprovalResult` that ``require`` read, when there is
+    one; its ``status`` says which of the two happened.
+    """
+
+    def __init__(self, message: str = "Approval denied.", result: Any = None) -> None:
         super().__init__(message, "APPROVAL_DENIED")
+        self.result = result
 
 
 class LumoAuthApprovalTimeoutError(LumoAuthError):
-    """An approval request expired before a human responded."""
+    """No person answered in time, so the action must not run.
 
-    def __init__(self, message: str = "Approval timed out.") -> None:
+    Raised when the request expired, and when the caller's wait ended while
+    the request was still pending. ``result`` is the last
+    :class:`~lumoauth.ApprovalResult` that ``require`` read, when there is
+    one: its ``status`` is ``"expired"`` or ``"pending"``.
+    """
+
+    def __init__(self, message: str = "Approval timed out.", result: Any = None) -> None:
         super().__init__(message, "APPROVAL_TIMEOUT")
+        self.result = result
 
 
 class LumoAuthApprovalNotDeliveredError(LumoAuthError):
@@ -282,3 +307,65 @@ class LumoAuthBudgetExceededError(LumoAuthRateLimitError):
         retry_after: Optional[float] = None,
     ) -> None:
         super().__init__(message, code, status_code, body, retry_after)
+
+
+class LumoAuthLimitExceededError(LumoAuthRateLimitError):
+    """429 with the body code ``limit_exceeded``: a limit rule refused the use.
+
+    An organization sets limit rules for an agent, such as an amount per day
+    or a number of uses per hour. LumoAuth answers this way when a request
+    for an approval or a redemption would pass such a limit. The message is
+    the server's description of the limit.
+
+    ``limit`` is the limit object of the answer, unchanged (for example
+    ``limit_id``, ``window``, ``max_amount``, ``used_amount``).
+    ``retry_after`` holds the seconds until the window starts again, or
+    ``None`` for a limit per task. The SDK never repeats the request.
+
+    It is a :class:`LumoAuthRateLimitError`, so code that catches the rate
+    limit error keeps working. ``code`` is ``limit_exceeded``.
+    """
+
+    def __init__(
+        self,
+        message: str = "A limit rule refused the use.",
+        code: str = "LIMIT_EXCEEDED",
+        status_code: int = 429,
+        body: Any = None,
+        retry_after: Optional[float] = None,
+        limit: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        super().__init__(message, code, status_code, body, retry_after)
+        self.limit: Optional[Dict[str, Any]] = dict(limit) if isinstance(limit, dict) else None
+
+
+class LumoAuthTooManyPendingApprovalsError(LumoAuthRateLimitError):
+    """429 with the body code ``too_many_pending_approvals``.
+
+    Too many requests of the agent already wait for a person, so LumoAuth
+    did not create another one. The message is the server's description.
+
+    ``scope`` says which count is full (for example ``"agent"``),
+    ``max_pending`` is the most that may wait, and ``pending`` is the number
+    that wait now. ``retry_after`` holds the seconds after which a request
+    can succeed. The SDK never repeats the request.
+
+    It is a :class:`LumoAuthRateLimitError`, so code that catches the rate
+    limit error keeps working. ``code`` is ``too_many_pending_approvals``.
+    """
+
+    def __init__(
+        self,
+        message: str = "Too many requests already wait for a person.",
+        code: str = "TOO_MANY_PENDING_APPROVALS",
+        status_code: int = 429,
+        body: Any = None,
+        retry_after: Optional[float] = None,
+        scope: Optional[str] = None,
+        max_pending: Optional[int] = None,
+        pending: Optional[int] = None,
+    ) -> None:
+        super().__init__(message, code, status_code, body, retry_after)
+        self.scope = scope
+        self.max_pending = max_pending
+        self.pending = pending

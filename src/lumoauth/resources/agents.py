@@ -7,8 +7,25 @@ import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
+from lumoauth._decisions import is_allowed_answer
 from lumoauth._http import HttpClient
-from lumoauth.errors import LumoAuthPermissionDeniedError, LumoAuthValidationError
+from lumoauth.enrollment import (
+    EnrollmentPending,
+    EnrollmentResult,
+    EnrollmentStart,
+    enrollment_jwk,
+    key_fingerprint,
+    parse_result,
+    parse_start_answer,
+    start_body,
+)
+from lumoauth.errors import (
+    LumoAuthApiError,
+    LumoAuthApprovalDeniedError,
+    LumoAuthApprovalTimeoutError,
+    LumoAuthPermissionDeniedError,
+    LumoAuthValidationError,
+)
 from lumoauth.resources.mcp import (
     deny_body,
     validate_registered_server_id,
@@ -16,11 +33,21 @@ from lumoauth.resources.mcp import (
 )
 
 if TYPE_CHECKING:  # pragma: no cover
+    from lumoauth.client_assertion import ClientAssertionSigner
     from lumoauth.dpop import DpopProofSigner
+    from lumoauth.receipts import ToolCallReceipt
 
 logger = logging.getLogger("lumoauth.agents")
 
-__all__ = ["AgentsResource", "AgentMcpToolDecision", "ConnectionToken", "WorkloadAttestation"]
+__all__ = [
+    "AgentsResource",
+    "AgentMcpToolDecision",
+    "ConnectionToken",
+    "EnrollmentPending",
+    "EnrollmentResult",
+    "EnrollmentStart",
+    "WorkloadAttestation",
+]
 
 
 @dataclass(frozen=True)
@@ -135,8 +162,7 @@ class AgentsResource:
         body: Dict[str, Any] = {"action": action}
         if context:
             body["context"] = dict(context)
-        headers = {"traceparent": traceparent} if traceparent else None
-        return self._http.call("agents.ask", json=body, headers=headers)
+        return self._http.call("agents.ask", json=body, traceparent=traceparent)
 
     def is_allowed(
         self,
@@ -145,8 +171,12 @@ class AgentsResource:
         *,
         traceparent: Optional[str] = None,
     ) -> bool:
-        """Boolean shorthand for :meth:`ask`."""
-        return bool(self.ask(action, context, traceparent=traceparent).get("allowed", False))
+        """Boolean shorthand for :meth:`ask`.
+
+        ``True`` only when the answer's ``allowed`` member is the JSON boolean
+        ``true``. A failed call raises; it never returns ``True``.
+        """
+        return is_allowed_answer(self.ask(action, context, traceparent=traceparent))
 
     # ── Usage ─────────────────────────────────────────────────────────
 
@@ -167,6 +197,41 @@ class AgentsResource:
         if tokens == 0 and cost_usd == 0:
             raise ValueError("report tokens or cost_usd greater than zero")
         return self._http.call("agents.reportUsage", json={"tokens": tokens, "cost_usd": cost_usd})
+
+    def report_tool_calls(
+        self, calls: Sequence[Union["ToolCallReceipt", Mapping[str, Any]]]
+    ) -> int:
+        """Tell LumoAuth which tool calls the agent made. Returns the number recorded.
+
+        LumoAuth writes one audit entry for each receipt, marked as reported
+        by the agent. A receipt holds the tool's name, the decision and the
+        outcome, and never the arguments or the result of the call. The SDK
+        sends receipts only when you call this method.
+
+        Args:
+            calls: :class:`~lumoauth.ToolCallReceipt` objects, or mappings
+                with the same members. A mapping may hold ``arguments``: the
+                SDK then sends their SHA-256 digest and not the arguments.
+                A list of more than 50 is sent in requests of 50, in order.
+                An empty list makes no request and returns 0.
+
+        Raises:
+            LumoAuthValidationError: A receipt is not valid. Every receipt is
+                checked before the first request.
+            LumoAuthApiError, LumoAuthNetworkError: A request failed. The
+                method does not retry and keeps no queue. A failed report
+                never changes the outcome of the tool call that it describes.
+        """
+        from lumoauth.receipts import receipt_chunks
+
+        recorded = 0
+        for chunk in receipt_chunks(calls):
+            answer = self._http.call("agents.reportToolCalls", json={"calls": chunk})
+            count = answer.get("recorded") if isinstance(answer, dict) else None
+            if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+                raise LumoAuthValidationError("unexpected answer to a tool-call report: no recorded count")
+            recorded += count
+        return recorded
 
     # ── Identity ──────────────────────────────────────────────────────
 
@@ -194,7 +259,8 @@ class AgentsResource:
             server_id: The registered MCP server id, such as
                 ``"mcp_0123456789abcdef01234567"``. It must name an active
                 MCP server.
-            tool: The tool name, at most 80 characters.
+            tool: The tool name, at most 80 bytes in UTF-8, without
+                ``/``, ``:``, ``#``, ``*`` and control characters.
 
         Returns:
             :class:`AgentMcpToolDecision`. A deny returns ``allowed=False``
@@ -317,6 +383,119 @@ class AgentsResource:
             identity=identity if isinstance(identity, dict) else {},
             raw=answer,
         )
+
+    # ── Enrollment by code (no credential) ────────────────────────────
+
+    def start_enrollment(
+        self,
+        capabilities: Sequence[Union[str, Mapping[str, Any]]],
+        *,
+        key: "ClientAssertionSigner",
+        name: Optional[str] = None,
+        host: str = "other",
+        host_label: Optional[str] = None,
+        delegation: bool = False,
+    ) -> EnrollmentStart:
+        """Start an agent enrollment by code and return the code to show.
+
+        This is the start request alone, for a tool that shows the code in
+        its own interface. :meth:`lumoauth.LumoAuthAgent.enroll` runs the
+        whole flow and stores the result.
+
+        The request carries no credential, and only the public half of
+        ``key``. Show the person :attr:`EnrollmentStart.shown`, then call
+        :meth:`poll_enrollment` with ``enrollment_code`` no faster than
+        ``interval`` seconds.
+
+        Args:
+            capabilities: What the agent asks for. Each entry is a scope such
+                as ``"invoices:read"``, or an object with ``scope``, ``risk``,
+                ``label`` and ``checked``. For a string the SDK sends the risk
+                ``read``, the scope as label and ``checked`` true. LumoAuth
+                grades each scope itself, and the approver sees the list.
+            key: A new P-256 key for this enrollment:
+                ``ClientAssertionSigner.generate("ES256")``. Keep it: the
+                enrolled agent signs in with it.
+            name: The agent's name, at most 100 characters. Default:
+                ``<program name> on <machine name>``.
+            host: ``"other"``, or ``"openclaw"`` or ``"hermes"``.
+            host_label: Where the agent runs. Default: the machine name.
+            delegation: Ask that the agent may act on behalf of the approver.
+
+        Raises:
+            LumoAuthValidationError: Before any request for an empty list,
+                more than 200 capabilities, a repeated scope or a scope in
+                the dot form. After the answer when its key fingerprint is
+                not the fingerprint of ``key``: do not poll then.
+            LumoAuthApiError: 400 ``invalid_request``, 404 for an unknown
+                organization, 429 for too many requests.
+        """
+        from lumoauth._jose import jwk_thumbprint
+
+        public = getattr(key, "public_jwk", None)
+        public = public() if callable(public) else public
+        if not isinstance(public, dict):
+            raise LumoAuthValidationError(
+                'start_enrollment() needs key=ClientAssertionSigner.generate("ES256")'
+            )
+        thumbprint = jwk_thumbprint(public)
+        body = start_body(
+            capabilities,
+            enrollment_jwk(public, thumbprint),
+            name=name,
+            host=host,
+            host_label=host_label,
+            delegation=delegation,
+        )
+        answer = self._http.call("agents.startEnrollment", json=body, auth=False)
+        return parse_start_answer(answer, key_fingerprint(thumbprint))
+
+    def poll_enrollment(self, enrollment_code: str) -> Union[EnrollmentResult, EnrollmentPending]:
+        """Ask once whether the person approved the enrollment.
+
+        Returns:
+            :class:`EnrollmentResult` after the approval. LumoAuth delivers
+            it once, so store it before you do anything else.
+            :class:`EnrollmentPending` while the person has not answered:
+            poll again after the interval, and add 5 seconds to the interval
+            when ``slow_down`` is true.
+
+        Raises:
+            LumoAuthApprovalDeniedError: The person refused (``access_denied``).
+            LumoAuthApprovalTimeoutError: The code expired (``expired_token``).
+            LumoAuthValidationError: The code is empty (no request), or the
+                result lacks ``agent_id``, ``issuer`` or ``token_endpoint``.
+            LumoAuthApiError: Any other error answer.
+            LumoAuthNetworkError: LumoAuth could not be reached. Nothing
+                changed on the server: poll again after the interval.
+        """
+        if not isinstance(enrollment_code, str) or not enrollment_code:
+            raise LumoAuthValidationError("poll_enrollment() needs the enrollment_code")
+        resp = self._http.call(
+            "agents.pollEnrollment", json={"enrollment_code": enrollment_code}, auth=False, raw=True
+        )
+        if resp.status_code == 400:
+            body = self._http._parse_body(resp)
+            error = body.get("error") if isinstance(body, dict) else None
+            if error == "authorization_pending":
+                return EnrollmentPending()
+            if error == "slow_down":
+                return EnrollmentPending(slow_down=True)
+            if error == "access_denied":
+                raise LumoAuthApprovalDeniedError("The enrollment was refused on the approval page.")
+            if error == "expired_token":
+                raise LumoAuthApprovalTimeoutError(
+                    "The enrollment code expired before anybody approved it. Start the enrollment again."
+                )
+        try:
+            answer = self._http._handle(resp)
+        except LumoAuthApiError as exc:
+            # The code is a secret of the flow: it is in no error text.
+            if enrollment_code in exc.message:
+                exc.message = exc.message.replace(enrollment_code, "[enrollment code]")
+                exc.args = (exc.message,)
+            raise
+        return parse_result(answer)
 
     # ── Token vault (the agent's own token) ───────────────────────────
 

@@ -1,0 +1,73 @@
+"""The machine that the rules look at: home, LumoAuth home, working directory.
+
+The rules never read ``os.environ`` directly; they get an :class:`Env`. The
+runtime builds one from the real process (:func:`current_env`), the tests
+build one from ``vectors/environment.json``.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, Optional, Tuple
+
+
+@dataclass(frozen=True)
+class Env:
+    home: str
+    #: Where LumoAuth keeps the agent's key and settings (SPEC §11.2).
+    lumoauth_home: str
+    cwd: str
+    #: The install directories of the SDK itself (SPEC §11.4 ``hostConfig``).
+    package_dirs: Tuple[str, ...] = ()
+    case_insensitive: bool = False
+    resolve_symlinks: bool = True
+    #: Extra variables that path expansion replaces (``$XDG_CONFIG_HOME`` ...), as pairs.
+    variables: Tuple[Tuple[str, str], ...] = ()
+
+    def expansions(self) -> Dict[str, str]:
+        """Variable name -> value for ``$NAME`` / ``${NAME}`` expansion."""
+        values = {"HOME": self.home, "LUMOAUTH_HOME": self.lumoauth_home}
+        for name, value in self.variables:
+            if value:
+                values.setdefault(name, value)
+        return values
+
+
+def default_lumoauth_home(home: Optional[str] = None, environ: Optional[Dict[str, str]] = None) -> str:
+    """``$LUMOAUTH_HOME``, else ``~/.lumoauth`` (sdk-contract ``env.json``)."""
+    env = os.environ if environ is None else environ
+    override = (env.get("LUMOAUTH_HOME") or "").strip()
+    if override:
+        return os.path.abspath(os.path.expanduser(override))
+    return os.path.join(home or os.path.expanduser("~"), ".lumoauth")
+
+
+def package_install_dirs() -> Tuple[str, ...]:
+    """Where the SDK's code lives: the ``lumoauth`` package directory."""
+    return (str(Path(__file__).resolve().parent.parent.parent),)
+
+
+def current_env() -> Env:
+    """The environment of this process right now."""
+    home = os.path.expanduser("~")
+    variables = []
+    for name in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"):
+        value = os.environ.get(name, "").strip()
+        if value:
+            variables.append((name, value))
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        cwd = home
+    return Env(
+        home=home,
+        lumoauth_home=default_lumoauth_home(home),
+        cwd=cwd,
+        package_dirs=package_install_dirs(),
+        case_insensitive=sys.platform in ("darwin", "win32"),
+        resolve_symlinks=True,
+        variables=tuple(variables),
+    )

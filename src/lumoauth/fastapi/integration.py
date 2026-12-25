@@ -17,7 +17,12 @@ from urllib.parse import urlencode, urlsplit
 
 from lumoauth._http import HttpClient
 from lumoauth._routes import format_path, normalize_custom_domain
-from lumoauth.errors import LumoAuthApiError, LumoAuthConfigError, LumoAuthError
+from lumoauth.errors import (
+    LumoAuthApiError,
+    LumoAuthConfigError,
+    LumoAuthError,
+    LumoAuthNetworkError,
+)
 from lumoauth.resources.auth import AuthResource
 
 try:
@@ -52,6 +57,80 @@ REFRESH_LEEWAY_SECONDS = 60
 _REFRESH_REUSE_SECONDS = 30
 # Browsers drop a cookie whose name and value are larger than this.
 _COOKIE_LIMIT_BYTES = 4096
+
+# ─── A request to LumoAuth that gave no result ─────────────────────────────
+#
+# sdk-contract/vectors/upstream-failure.json. The caller of the application
+# never gets LumoAuth's status, message or body: an outage or a refused client
+# credential at LumoAuth is not the caller's 401. The answers below are fixed
+# texts, and the reason goes to the log.
+
+_UNAVAILABLE_BODY = {
+    "error": "temporarily_unavailable",
+    "error_description": "LumoAuth could not answer. Try again later.",
+}
+_SERVER_ERROR_BODY = {
+    "error": "server_error",
+    "error_description": "This application could not complete the request at LumoAuth.",
+}
+_SIGN_IN_AGAIN_BODY = {
+    "error": "invalid_grant",
+    "error_description": "The sign-in could not be completed. Start the sign-in again.",
+}
+
+
+def _upstream_failure(exc: BaseException) -> Tuple[int, Dict[str, str], Dict[str, str]]:
+    """The status, the body and the headers of the answer for a failed request to LumoAuth.
+
+    503 ``temporarily_unavailable`` when LumoAuth could not answer: no
+    connection, a timeout, a status 5xx or 429, or signing keys that cannot be
+    read. 502 ``server_error`` in every other case: LumoAuth refused the
+    application's own credential or request, or its answer could not be read.
+    The answer carries ``Cache-Control: no-store``, and the ``Retry-After`` of
+    LumoAuth when that was a whole number of seconds. Nothing else of
+    LumoAuth's answer is in it.
+    """
+    headers = {"Cache-Control": "no-store"}
+    status_code = getattr(exc, "status_code", None)
+    unavailable = (
+        isinstance(exc, LumoAuthNetworkError)
+        or (isinstance(exc, LumoAuthApiError) and isinstance(status_code, int)
+            and (status_code == 429 or status_code >= 500))
+        or getattr(exc, "code", None) == "TOKEN_KEYS_UNAVAILABLE"
+    )
+    if not unavailable:
+        return 502, dict(_SERVER_ERROR_BODY), headers
+    retry_after = getattr(exc, "retry_after", None)
+    if (
+        isinstance(retry_after, (int, float)) and not isinstance(retry_after, bool)
+        and retry_after >= 0 and float(retry_after).is_integer()
+    ):
+        headers["Retry-After"] = str(int(retry_after))
+    return 503, dict(_UNAVAILABLE_BODY), headers
+
+
+def _oauth_error(exc: BaseException) -> Optional[str]:
+    """The ``error`` member of LumoAuth's answer, for the log and for ``invalid_grant``."""
+    body = getattr(exc, "body", None)
+    code = body.get("error") if isinstance(body, dict) else None
+    return code if isinstance(code, str) else None
+
+
+def _log_no_result(what: str, exc: BaseException) -> None:
+    """Write the reason of a failed request to LumoAuth to the log, once.
+
+    An SDK error never holds a credential. For any other exception only the
+    class is written, with the traceback.
+    """
+    if isinstance(exc, LumoAuthApiError):
+        logger.warning(
+            "lumoauth.fastapi: %s failed: LumoAuth answered HTTP %s (%s): %s",
+            what, exc.status_code, _oauth_error(exc) or exc.code, exc.message,
+        )
+    elif isinstance(exc, LumoAuthError):
+        logger.warning("lumoauth.fastapi: %s failed: %s: %s", what, type(exc).__name__, exc)
+    else:
+        logger.warning("lumoauth.fastapi: %s failed: %s", what, type(exc).__name__, exc_info=exc)
 
 
 class User(BaseModel):
@@ -327,6 +406,15 @@ class LumoAuthFastAPI:
     def exchange_code(
         self, code: str, code_verifier: str, redirect_uri: str
     ) -> dict[str, Any]:
+        """Exchange the code of the callback for tokens.
+
+        A failed request raises ``HTTPException`` with a fixed text, and the
+        reason goes to the log. ``invalid_grant`` is 400, because the code
+        came from the caller. An outage of LumoAuth is 503
+        ``temporarily_unavailable``. Every other failure is 502
+        ``server_error``. The answer never holds LumoAuth's status, message
+        or body. A ``LumoAuthConfigError`` is raised as it is.
+        """
         try:
             return self.auth_resource().exchange_code(
                 code,
@@ -335,18 +423,18 @@ class LumoAuthFastAPI:
                 dpop=self._dpop_signer,
                 **self._client_credentials(),
             )
-        except LumoAuthApiError as exc:
-            err = exc.body if isinstance(exc.body, dict) else {}
-            raise HTTPException(
-                status_code=502,
-                detail={
-                    "error": err.get("error", "token_exchange_failed"),
-                    "error_description": err.get(
-                        "error_description",
-                        f"HTTP {exc.status_code} from token endpoint",
-                    ),
-                },
-            ) from exc
+        except LumoAuthConfigError:
+            raise
+        except LumoAuthError as exc:
+            _log_no_result("the token request of the sign-in callback", exc)
+            if isinstance(exc, LumoAuthApiError) and _oauth_error(exc) == "invalid_grant":
+                raise HTTPException(
+                    status_code=400,
+                    detail=dict(_SIGN_IN_AGAIN_BODY),
+                    headers={"Cache-Control": "no-store"},
+                ) from exc
+            status_code, body, headers = _upstream_failure(exc)
+            raise HTTPException(status_code=status_code, detail=body, headers=headers) from exc
 
     def fetch_userinfo(self, access_token: str, token_type: Optional[str] = None) -> dict[str, Any]:
         bound = self._dpop_signer is not None and str(token_type or "").lower() == "dpop"
@@ -394,8 +482,13 @@ class LumoAuthFastAPI:
         a refresh token, it is refreshed first and the session is updated.
         Answers 401 when nobody is signed in, and when the token has expired
         and cannot be refreshed; the LumoAuth state of the session is then
-        cleared, so the user signs in again. Answers 503 when LumoAuth cannot
-        be reached for the refresh, and keeps the session.
+        cleared, so the user signs in again. Answers 503
+        ``temporarily_unavailable`` when LumoAuth could not answer the
+        refresh (no connection, a timeout, a status 5xx or 429), and keeps
+        the session. Answers 502 ``server_error`` when LumoAuth refused the
+        application's own credential or request, and clears the LumoAuth
+        state of the session. The 502 and 503 answers are fixed texts, and
+        the reason is in the log.
 
         Use it as ``token: str = Depends(lumo.access_token)``.
         """
@@ -421,19 +514,33 @@ class LumoAuthFastAPI:
             )
         try:
             fresh = self._refresh(refresh_token)
+        except LumoAuthConfigError:
+            raise
         except LumoAuthApiError as exc:
-            # The sign-in is no longer valid (refresh token expired or revoked).
-            logger.info("lumoauth.fastapi: refresh refused (HTTP %s); signing the user out", exc.status_code)
+            status_code, body, headers = _upstream_failure(exc)
+            if status_code == 503:
+                # An outage (5xx, 429) says nothing about the sign-in: the session stays.
+                _log_no_result("the renewal of the session's tokens", exc)
+                raise HTTPException(status_code=503, detail=body, headers=headers) from exc
+            if _oauth_error(exc) == "invalid_grant":
+                # The sign-in is no longer valid (refresh token expired or revoked).
+                logger.info("lumoauth.fastapi: refresh refused (HTTP %s); signing the user out", exc.status_code)
+                _clear_state(request)
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail={"error": "token_expired", "error_description": "The sign-in has expired"},
+                ) from exc
+            # LumoAuth refused the application's own credential or request.
+            # The caller did nothing wrong and cannot repair it, so this is
+            # not the caller's 401. The session ends as it did before.
+            _log_no_result("the renewal of the session's tokens", exc)
             _clear_state(request)
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail={"error": "token_expired", "error_description": "The sign-in has expired"},
-            ) from exc
+            raise HTTPException(status_code=502, detail=body, headers=headers) from exc
         except LumoAuthError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail={"error": "token_refresh_failed", "error_description": "LumoAuth could not be reached"},
-            ) from exc
+            # No connection, a timeout (503), or an answer that could not be read (502).
+            _log_no_result("the renewal of the session's tokens", exc)
+            status_code, body, headers = _upstream_failure(exc)
+            raise HTTPException(status_code=status_code, detail=body, headers=headers) from exc
         state["tokens"] = self._session_tokens(fresh, tokens)
         _write_state(request, state)
         return str(fresh["access_token"])
@@ -479,6 +586,9 @@ class LumoAuthFastAPI:
                 fresh = self.auth_resource().refresh_token(
                     refresh_token, dpop=self._dpop_signer, **self._client_credentials()
                 )
+                if not isinstance(fresh, dict) or not isinstance(fresh.get("access_token"), str):
+                    # Only a complete answer is kept for the requests that follow.
+                    raise LumoAuthError("the answer of the refresh has no access token")
                 self._refreshed[key] = (time.monotonic(), fresh)
                 return fresh
             finally:
@@ -612,24 +722,13 @@ class LumoAuthFastAPI:
                     pushed = cfg.auth_resource().push_authorization_request(
                         pushed_params, dpop=cfg._dpop_signer, **cfg._client_credentials()
                     )
-                except LumoAuthApiError as exc:
-                    err = exc.body if isinstance(exc.body, dict) else {}
-                    logger.warning("lumoauth.fastapi: pushed authorization request refused (HTTP %s)", exc.status_code)
-                    return JSONResponse(
-                        {
-                            "error": err.get("error", "par_failed"),
-                            "error_description": err.get(
-                                "error_description", f"HTTP {exc.status_code} from the pushed authorization request endpoint"
-                            ),
-                        },
-                        status_code=502,
-                    )
+                except LumoAuthConfigError:
+                    raise
                 except LumoAuthError as exc:
-                    logger.warning("lumoauth.fastapi: pushed authorization request failed: %s", exc)
-                    return JSONResponse(
-                        {"error": "temporarily_unavailable", "error_description": "LumoAuth could not be reached"},
-                        status_code=503,
-                    )
+                    # 503 for an outage, 502 for a refusal. A fixed text; the reason is in the log.
+                    _log_no_result("the pushed authorization request", exc)
+                    status_code, body, headers = _upstream_failure(exc)
+                    return JSONResponse(body, status_code=status_code, headers=headers)
                 location = cfg.auth_resource().authorization_url(
                     client_id=cfg.client_id, request_uri=pushed.request_uri
                 )
@@ -697,15 +796,27 @@ class LumoAuthFastAPI:
                     code_verifier=flow["code_verifier"],
                     redirect_uri=flow["redirect_uri"],
                 )
-            except HTTPException:
+            except (HTTPException, LumoAuthConfigError):
                 raise
-            except Exception as exc:
-                return JSONResponse(
-                    {"error": "token_exchange_failed", "error_description": str(exc)},
-                    status_code=502,
-                )
+            except Exception as exc:  # noqa: BLE001 - the caller never gets the text of an exception
+                _log_no_result("the token request of the sign-in callback", exc)
+                status_code, body, headers = _upstream_failure(exc)
+                return JSONResponse(body, status_code=status_code, headers=headers)
 
-            userinfo = cfg.fetch_userinfo(tokens["access_token"], tokens.get("token_type"))
+            try:
+                if not isinstance(tokens, dict) or not isinstance(tokens.get("access_token"), str):
+                    raise LumoAuthError("the token answer has no access token")
+                userinfo = cfg.fetch_userinfo(tokens["access_token"], tokens.get("token_type"))
+                if not isinstance(userinfo, dict) or not userinfo.get("sub"):
+                    raise LumoAuthError("the userinfo answer names no user")
+            except LumoAuthConfigError:
+                raise
+            except LumoAuthError as exc:
+                # Nobody is signed in without the user. The token of this
+                # request is the application's own, so a refusal is 502.
+                _log_no_result("the userinfo request of the sign-in callback", exc)
+                status_code, body, headers = _upstream_failure(exc)
+                return JSONResponse(body, status_code=status_code, headers=headers)
             sess_state["tokens"] = cfg._session_tokens(tokens)
             sess_state["user"] = userinfo
             sess_state.pop("flow", None)

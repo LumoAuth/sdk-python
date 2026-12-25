@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import base64
 import datetime
 import email.utils
 import logging
 import math
 import time
 from typing import TYPE_CHECKING, Any, Callable, Dict, Mapping, Optional
+
+from urllib.parse import urljoin, urlsplit
 
 import requests
 
@@ -19,15 +22,19 @@ from lumoauth._routes import (
     org_api_base,
     strip_org_segment,
 )
+from lumoauth.trace import TRACEPARENT_HEADER, resolve_traceparent
 from lumoauth.errors import (
     LumoAuthApiError,
     LumoAuthAuthenticationError,
     LumoAuthBudgetExceededError,
     LumoAuthConfigError,
+    LumoAuthLimitExceededError,
     LumoAuthNetworkError,
     LumoAuthNotFoundError,
     LumoAuthPermissionDeniedError,
     LumoAuthRateLimitError,
+    LumoAuthTooManyPendingApprovalsError,
+    LumoAuthValidationError,
 )
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -54,6 +61,8 @@ _BODY_CODE_ERRORS = {
     "invalid_client": LumoAuthAuthenticationError,
     "unauthorized_client": LumoAuthPermissionDeniedError,
     "access_denied": LumoAuthPermissionDeniedError,
+    "limit_exceeded": LumoAuthLimitExceededError,
+    "too_many_pending_approvals": LumoAuthTooManyPendingApprovalsError,
 }
 
 
@@ -97,6 +106,7 @@ class HttpClient:
         verify_tls: bool = True,
         session: Optional[requests.Session] = None,
         custom_domain: Optional[str] = None,
+        traceparent_provider: Optional[Callable[[], Optional[str]]] = None,
     ) -> None:
         # Raises LumoAuthConfigError for a malformed value, when the client
         # is created. A custom domain that is set wins over the base URL.
@@ -110,6 +120,8 @@ class HttpClient:
         self.session = session if session is not None else requests.Session()
         # Set when the bearer token from ``token_provider`` is DPoP-bound.
         self.dpop: Optional["DpopProofSigner"] = None
+        #: Called for each request; gives the W3C ``traceparent`` to send, or ``None``.
+        self.traceparent_provider = traceparent_provider
 
     # ── URL helpers ───────────────────────────────────────────────────
 
@@ -193,6 +205,7 @@ class HttpClient:
         allow_redirects: Optional[bool] = None,
         prepare: Optional[Callable[[], Mapping[str, Any]]] = None,
         bearer: Optional[str] = None,
+        traceparent: Optional[str] = None,
     ) -> Any:
         """Invoke a route from the :mod:`lumoauth._routes` registry."""
         method, path = self._fill_route(route, path_params)
@@ -210,6 +223,7 @@ class HttpClient:
             allow_redirects=allow_redirects,
             prepare=prepare,
             bearer=bearer,
+            traceparent=traceparent,
         )
 
     def request(
@@ -228,6 +242,7 @@ class HttpClient:
         allow_redirects: Optional[bool] = None,
         prepare: Optional[Callable[[], Mapping[str, Any]]] = None,
         bearer: Optional[str] = None,
+        traceparent: Optional[str] = None,
     ) -> Any:
         """Send a request to a path (joined to ``base_url``) or a full URL.
 
@@ -235,9 +250,13 @@ class HttpClient:
         status mapping (transport errors are still wrapped). ``dpop`` adds a
         DPoP proof without a token (token endpoint); bearer tokens are
         DPoP-bound when :attr:`dpop` is set on the client.
-        ``allow_redirects=False`` makes a redirect answer an error instead of
-        a second request: use it for a call whose body must not be sent to
-        another address.
+        A redirect is followed only while its ``Location`` has the origin
+        (scheme, host and port) of the request, and at most
+        :data:`MAX_REDIRECTS` times. A redirect to another origin raises
+        :class:`LumoAuthNetworkError` before a second request: the headers
+        and the body of a request can hold a credential.
+        ``allow_redirects=False`` makes every redirect answer an error
+        instead of a second request.
 
         ``prepare`` is called before every attempt and returns the ``data``,
         ``json`` and extra ``headers`` of that attempt. A body that holds a
@@ -249,14 +268,28 @@ class HttpClient:
         the client's credentials. With ``dpop`` it goes out as
         ``Authorization: DPoP …`` with a proof that carries its ``ath`` (a new
         proof per attempt); without, as ``Bearer``.
+
+        Every request carries a W3C ``traceparent`` header
+        (:mod:`lumoauth.trace`). ``traceparent`` is the caller's value for
+        this one call; an invalid value is not sent. A ``traceparent`` in
+        ``headers`` is kept as it is.
         """
-        url = (
-            path_or_url
-            if path_or_url.startswith(("http://", "https://"))
-            else f"{self.base_url}{self._own_path(path_or_url)}"
-        )
+        if path_or_url.startswith(("http://", "https://")):
+            url = path_or_url
+        elif path_or_url.startswith("/"):
+            url = f"{self.base_url}{self._own_path(path_or_url)}"
+        else:
+            # Text such as "@other.example/x" after the base URL would name
+            # another host, and the credential would go there.
+            raise LumoAuthValidationError(
+                "The address of a request is a full http(s) URL or a path that starts with '/'."
+            )
 
         hdrs: Dict[str, str] = dict(headers or {})
+        if not any(name.lower() == TRACEPARENT_HEADER for name in hdrs):
+            # The header is not part of a DPoP proof, and both attempts of a
+            # use_dpop_nonce retry carry the same value.
+            hdrs[TRACEPARENT_HEADER] = resolve_traceparent(traceparent, self.traceparent_provider)
         signer = dpop
         proof_token: Optional[str] = None
         if bearer:
@@ -278,42 +311,78 @@ class HttpClient:
                 # Authorization header free for bearer tokens).
                 hdrs["X-API-Key"] = self.api_key
         add_proof = signer is not None and "DPoP" not in hdrs
-        extra: Dict[str, Any] = {}
-        if allow_redirects is not None:
-            extra["allow_redirects"] = allow_redirects
+        send_method = method.upper()
+        send_params = dict(params) if params else None
+        redirects = 0
 
-        for attempt in (0, 1):
-            send_headers = dict(hdrs)
-            send_json, send_data = json, data
-            if prepare is not None:
-                parts = prepare()
-                send_json = parts.get("json", json)
-                send_data = parts.get("data", data)
-                send_headers.update(parts.get("headers") or {})
-            if add_proof:
-                send_headers["DPoP"] = signer.create_proof(method, url, access_token=proof_token)
-            try:
-                resp = self.session.request(
-                    method.upper(),
-                    url,
-                    json=send_json,
-                    data=send_data,
-                    params=dict(params) if params else None,
-                    headers=send_headers,
-                    timeout=timeout if timeout is not None else self.timeout,
-                    verify=self.verify_tls,
-                    **extra,
-                )
-            except requests.RequestException as exc:
+        while True:
+            for attempt in (0, 1):
+                send_headers = dict(hdrs)
+                send_json, send_data = json, data
+                if prepare is not None:
+                    parts = prepare()
+                    send_json = parts.get("json", json)
+                    send_data = parts.get("data", data)
+                    send_headers.update(parts.get("headers") or {})
+                if add_proof:
+                    send_headers["DPoP"] = signer.create_proof(send_method, url, access_token=proof_token)
+                _refuse_misplaced_agent_key(url, self.base_url, send_headers, send_data)
+                try:
+                    # The HTTP library never follows a redirect by itself: it
+                    # removes only ``Authorization`` on the way to another
+                    # host, and keeps every other header and, on 307 and 308,
+                    # the body.
+                    resp = self.session.request(
+                        send_method,
+                        url,
+                        json=send_json,
+                        data=send_data,
+                        params=send_params,
+                        headers=send_headers,
+                        timeout=timeout if timeout is not None else self.timeout,
+                        verify=self.verify_tls,
+                        allow_redirects=False,
+                    )
+                except requests.RequestException as exc:
+                    raise LumoAuthNetworkError(
+                        f"Request to {url} failed: {exc}", cause=exc
+                    ) from exc
+                if not add_proof:
+                    break
+                signer.observe_response(url, resp.headers)
+                if attempt == 1 or not _wants_new_nonce(resp):
+                    break
+                logger.debug("Server asked for a DPoP nonce; retrying %s %s once", send_method, url)
+
+            location = _redirect_location(resp)
+            if location is None or allow_redirects is False:
+                break
+            target = _redirect_target(url, location)
+            if target is None or not same_origin(target, url):
                 raise LumoAuthNetworkError(
-                    f"Request to {url} failed: {exc}", cause=exc
-                ) from exc
-            if not add_proof:
-                break
-            signer.observe_response(url, resp.headers)
-            if attempt == 1 or not _wants_new_nonce(resp):
-                break
-            logger.debug("Server asked for a DPoP nonce; retrying %s %s once", method, url)
+                    f"The request to {_origin_text(url)} was redirected to "
+                    f"{_origin_text(target)}. A redirect to another origin is not followed, "
+                    "because the request can hold a credential. Check the base URL of the client."
+                )
+            if redirects >= MAX_REDIRECTS:
+                raise LumoAuthNetworkError(
+                    f"The request to {_origin_text(url)} was redirected more than "
+                    f"{MAX_REDIRECTS} times."
+                )
+            redirects += 1
+            close = getattr(resp, "close", None)
+            if callable(close):
+                close()
+            if _becomes_get(resp.status_code, send_method):
+                # 301, 302 and 303: the next request is a GET without a body.
+                send_method = "GET"
+                json = data = prepare = None
+                hdrs = {
+                    name: value for name, value in hdrs.items()
+                    if name.lower() not in ("content-type", "content-length", "transfer-encoding")
+                }
+            # The address of the redirect holds its own query.
+            url, send_params = target, None
 
         if raw:
             return resp
@@ -335,6 +404,26 @@ class HttpClient:
         if err_cls is not None and issubclass(err_cls, LumoAuthRateLimitError):
             # LumoAuthBudgetExceededError is a LumoAuthRateLimitError too.
             retry_after = _parse_retry_after(resp.headers.get("Retry-After"))
+            details = body if isinstance(body, dict) else {}
+            if err_cls in (LumoAuthLimitExceededError, LumoAuthTooManyPendingApprovalsError):
+                # The body's retry_after first, then the header. A limit per
+                # task has neither, and the value stays None.
+                stated = _seconds(details.get("retry_after"))
+                retry_after = stated if stated is not None else retry_after
+            if err_cls is LumoAuthLimitExceededError:
+                raise err_cls(
+                    message, code=code or err_cls().code, status_code=resp.status_code,
+                    body=body, retry_after=retry_after, limit=details.get("limit"),
+                )
+            if err_cls is LumoAuthTooManyPendingApprovalsError:
+                scope = details.get("scope")
+                raise err_cls(
+                    message, code=code or err_cls().code, status_code=resp.status_code,
+                    body=body, retry_after=retry_after,
+                    scope=scope if isinstance(scope, str) else None,
+                    max_pending=_count(details.get("max_pending")),
+                    pending=_count(details.get("pending")),
+                )
             raise err_cls(
                 message, code=code or err_cls().code,
                 status_code=resp.status_code, body=body, retry_after=retry_after,
@@ -346,9 +435,12 @@ class HttpClient:
                 status_code=resp.status_code,
                 body=body,
             )
-        raise LumoAuthApiError(
+        error = LumoAuthApiError(
             message, code=code or "API_ERROR", status_code=resp.status_code, body=body
         )
+        if resp.status_code >= 500:
+            error.retry_after = _parse_retry_after(resp.headers.get("Retry-After"))
+        raise error
 
     @staticmethod
     def _parse_body(resp: requests.Response) -> Any:
@@ -395,6 +487,152 @@ def _wants_new_nonce(resp: requests.Response) -> bool:
     if resp.status_code not in (400, 401):
         return False
     return wants_new_nonce(resp.status_code, resp.headers, HttpClient._parse_body(resp))
+
+
+# ── The agent API key goes to LumoAuth only ─────────────────────────
+
+AGENT_KEY_PREFIX = "agk_"
+#: Form members that hold a token to exchange. An API key is never one.
+_TOKEN_MEMBERS = ("subject_token", "actor_token", "assertion")
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+#: The number of redirects on one origin that a request follows.
+MAX_REDIRECTS = 5
+
+_REDIRECT_STATUSES = (301, 302, 303, 307, 308)
+
+
+def _redirect_location(resp: Any) -> Optional[str]:
+    """The ``Location`` of a redirect answer, or ``None`` for every other answer."""
+    if getattr(resp, "status_code", None) not in _REDIRECT_STATUSES:
+        return None
+    headers = getattr(resp, "headers", None)
+    location = headers.get("Location") or headers.get("location") if headers else None
+    return location if isinstance(location, str) and location.strip() else None
+
+
+def _redirect_target(url: str, location: str) -> Optional[str]:
+    """The absolute http(s) address that *location* names, or ``None``."""
+    location = location.strip()
+    if "\\" in location or any(ord(char) < 0x21 or ord(char) == 0x7F for char in location):
+        return None
+    try:
+        target = urljoin(url, location)
+        parts = urlsplit(target)
+        if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
+            return None
+        parts.port  # an invalid port raises ValueError
+    except ValueError:
+        return None
+    # A fragment is never sent.
+    return target.split("#", 1)[0]
+
+
+def _becomes_get(status: int, method: str) -> bool:
+    """The method rules of a followed redirect, as browsers and ``requests`` apply them."""
+    if method == "HEAD":
+        return False
+    if status == 303:
+        return method != "GET"
+    if status == 302:
+        return method != "GET"
+    return status == 301 and method == "POST"
+
+
+def _origin_text(url: Optional[str]) -> str:
+    """Scheme, host and port of *url* and nothing else: no user, path or query."""
+    try:
+        parts = urlsplit(url or "")
+        scheme, host = parts.scheme.lower(), parts.hostname
+        if scheme not in ("http", "https") or not host:
+            return "an address that is not an http(s) URL"
+        if ":" in host:
+            host = f"[{host}]"
+        port = parts.port
+        if port is None or port == _DEFAULT_PORTS.get(scheme):
+            return f"{scheme}://{host}"
+        return f"{scheme}://{host}:{port}"
+    except ValueError:
+        return "an address that is not an http(s) URL"
+
+
+def same_origin(url: str, base_url: str) -> bool:
+    """``True`` when *url* has the scheme, host and port of *base_url* and names no user."""
+    try:
+        target, own = urlsplit(url), urlsplit(base_url)
+        if target.username is not None or not target.hostname:
+            return False
+        return (
+            target.scheme.lower(),
+            target.hostname.lower(),
+            target.port or _DEFAULT_PORTS.get(target.scheme.lower()),
+        ) == (own.scheme.lower(), (own.hostname or "").lower(), own.port or _DEFAULT_PORTS.get(own.scheme.lower()))
+    except ValueError:
+        return False
+
+
+def _is_agent_key(value: Any) -> bool:
+    return isinstance(value, str) and value.strip().startswith(AGENT_KEY_PREFIX)
+
+
+def _header_holds_agent_key(name: str, value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    if name.lower() == "x-api-key":
+        return _is_agent_key(value)
+    if name.lower() != "authorization":
+        return False
+    scheme, _, credential = value.strip().partition(" ")
+    if scheme.lower() == "basic":
+        try:
+            credential = base64.b64decode(credential.strip(), validate=False).decode("utf-8", "replace")
+        except ValueError:
+            return False
+    return _is_agent_key(credential)
+
+
+def _refuse_misplaced_agent_key(url: str, base_url: str, headers: Mapping[str, Any], data: Any) -> None:
+    """The last check before a request leaves: an agent API key (``agk_``) is in no wrong place.
+
+    The key is a credential that does not expire. It goes to LumoAuth as
+    ``Authorization: Bearer`` and as ``client_id`` of a token request, and
+    nowhere else. The error text never holds the key.
+    """
+    form = data if isinstance(data, Mapping) else {}
+    for member in _TOKEN_MEMBERS:
+        if _is_agent_key(form.get(member)):
+            raise LumoAuthConfigError(
+                f"An agent API key cannot be the {member} of a token request. This call needs an agent "
+                "that signs in with a client secret, a private key or an enrollment."
+            )
+    if same_origin(url, base_url):
+        return
+    in_header = any(_header_holds_agent_key(name, value) for name, value in headers.items())
+    if in_header or any(_is_agent_key(value) for value in form.values()):
+        raise LumoAuthConfigError(
+            "An agent API key goes to LumoAuth only. This request has another address, so it was not sent."
+        )
+
+
+def refuse_api_key_agent(agent: Any, call: str) -> None:
+    """Raise for a call that exchanges the agent's access token: an API-key agent has none."""
+    if getattr(agent, "authentication", None) == "api_key":
+        raise LumoAuthConfigError(
+            f"{call} needs an agent that signs in with a client secret, a private key or an enrollment. "
+            "An agent with an API key has no access token to exchange."
+        )
+
+
+def _seconds(value: Any) -> Optional[float]:
+    """A ``retry_after`` member of an error body: a finite number that is not negative."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if math.isfinite(value) and value >= 0 else None
+
+
+def _count(value: Any) -> Optional[int]:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
 
 
 def _parse_retry_after(value: Optional[str], now: Optional[float] = None) -> Optional[float]:

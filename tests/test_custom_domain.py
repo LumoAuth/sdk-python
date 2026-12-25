@@ -627,12 +627,14 @@ def test_require_approval_helper_on_a_custom_domain(agent, fake_session, monkeyp
     fake_session.queue(
         FakeResponse(200, {"approval_token": "tok_abc", "status": "pending"}),
         FakeResponse(200, {"status": "approved", "approval_token": "tok_abc"}),
+        FakeResponse(200, {"redeemed": True, "use": 1}),
     )
     result = require_approval(agent, task_id="t", reason="r", on_behalf_of="u")
     assert result.status == "approved"
     assert _urls(fake_session)[1:] == [
         DOMAIN + "/api/v1/agents/me/approvals",
         DOMAIN + "/api/v1/agents/me/approvals/tok_abc/status",
+        DOMAIN + "/api/v1/agents/me/approvals/tok_abc/redeem",
     ]
 
 

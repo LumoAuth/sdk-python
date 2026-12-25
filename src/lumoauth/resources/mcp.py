@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import unicodedata
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, Literal, Optional
 from urllib.parse import urlsplit
@@ -93,10 +94,28 @@ def _require_text(value: Any, what: str) -> None:
 
 
 def _check_name(value: str, what: str) -> None:
+    """The server's rule for a tool name and a server id (sdk-contract/vectors/tool-names.json)."""
     bad = [c for c in _FORBIDDEN_CHARS if c in value]
     if bad:
         raise LumoAuthValidationError(
             f"invalid {what} {value!r}: it must not contain '/', ':', '#' or '*'"
+        )
+    # Unicode category Cc: U+0000 to U+001F, U+007F, and U+0080 to U+009F.
+    # A name with a line feed or a tab would look like another name in a list.
+    if any(unicodedata.category(c) == "Cc" for c in value):
+        raise LumoAuthValidationError(
+            f"invalid {what} {value!r}: it must not contain a control character, "
+            "such as a line feed or a tab"
+        )
+    # The server counts the bytes of the UTF-8 text. A lone surrogate has no
+    # UTF-8 form, and the server refuses it.
+    try:
+        size = len(value.encode("utf-8"))
+    except UnicodeEncodeError:
+        raise LumoAuthValidationError(f"invalid {what}: it is not valid Unicode text") from None
+    if size > _MAX_TOOL_LENGTH:
+        raise LumoAuthValidationError(
+            f"invalid {what}: it has {size} bytes in UTF-8, and the limit is {_MAX_TOOL_LENGTH}"
         )
 
 
@@ -114,11 +133,6 @@ def validate_tool_name(tool: Any) -> None:
     """Check an MCP tool name before it is sent to LumoAuth."""
     _require_text(tool, "tool")
     _check_name(tool, "tool name")
-    if len(tool) > _MAX_TOOL_LENGTH:
-        raise LumoAuthValidationError(
-            f"invalid tool name: it has {len(tool)} characters, "
-            f"and the limit is {_MAX_TOOL_LENGTH}"
-        )
 
 
 def deny_body(exc: LumoAuthPermissionDeniedError) -> Optional[Dict[str, Any]]:
@@ -269,7 +283,8 @@ class McpResource:
             subject_type: ``"user" or "agent"``.
             subject_id: The ``sub`` claim of the verified MCP token. For
                 an agent you may also pass the agent id (``agt_…``).
-            tool: The tool name, at most 80 characters.
+            tool: The tool name, at most 80 bytes in UTF-8, without
+                ``/``, ``:``, ``#``, ``*`` and control characters.
             traceparent: Optional W3C ``traceparent`` header value to
                 correlate the authorization decision in the LumoAuth
                 audit log with the caller's distributed trace.
@@ -297,13 +312,12 @@ class McpResource:
         validate_tool_name(tool)
 
         payload = {"subject": {"type": subject_type, "id": subject_id}, "tool": tool}
-        headers = {"traceparent": traceparent} if traceparent else None
         try:
             body = self._http.call(
                 "mcp.authorize_tool",
                 path_params={"server_id": server_id},
                 json=payload,
-                headers=headers,
+                traceparent=traceparent,
             )
         except LumoAuthPermissionDeniedError as exc:
             body = deny_body(exc)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Mapping, Optional, Set
 
+from lumoauth._decisions import is_allowed_answer
 from lumoauth._http import HttpClient
 from lumoauth.errors import LumoAuthValidationError
 
@@ -42,13 +43,13 @@ class PermissionsResource:
                 caller. It is sent as ``subject: {"type": "agent", "id": …}``.
 
         Asking about another subject needs the ``authz:check`` scope (API keys
-        can hold it) or the ``authz.check`` permission; without it LumoAuth
+        can hold it); without it LumoAuth
         answers 403 ``INSUFFICIENT_PERMISSIONS``. An id that is not in the
         organization gets 404 ``SUBJECT_NOT_FOUND``. Without either argument
         the check answers for the principal behind the credential (for an API
         key, the user who created the key).
         """
-        return bool(self.check_detailed(permission, context, user_id=user_id, agent_id=agent_id).get("allowed", False))
+        return is_allowed_answer(self.check_detailed(permission, context, user_id=user_id, agent_id=agent_id))
 
     def check_detailed(
         self,
@@ -86,7 +87,7 @@ class PermissionsResource:
         agent_id: Optional[str] = None,
     ) -> bool:
         """``True`` if the principal has at least one of *permissions* (OR)."""
-        return bool(self.check_any_detailed(permissions, context, user_id=user_id, agent_id=agent_id).get("allowed", False))
+        return is_allowed_answer(self.check_any_detailed(permissions, context, user_id=user_id, agent_id=agent_id))
 
     def check_all(
         self,
@@ -97,7 +98,7 @@ class PermissionsResource:
         agent_id: Optional[str] = None,
     ) -> bool:
         """``True`` if the principal has all of *permissions* (AND)."""
-        return bool(self.check_all_detailed(permissions, context, user_id=user_id, agent_id=agent_id).get("allowed", False))
+        return is_allowed_answer(self.check_all_detailed(permissions, context, user_id=user_id, agent_id=agent_id))
 
     def check_any_detailed(
         self,

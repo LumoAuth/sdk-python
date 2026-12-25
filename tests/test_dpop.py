@@ -196,7 +196,8 @@ def test_use_dpop_nonce_is_retried_only_once(agent, fake_session):
         FakeResponse(400, {"error": "use_dpop_nonce"}, headers={"DPoP-Nonce": "n1"}),
         FakeResponse(400, {"error": "use_dpop_nonce"}, headers={"DPoP-Nonce": "n2"}),
     )
-    assert agent.authenticate() is False
+    with pytest.raises(LumoAuthApiError):
+        agent.authenticate()
     assert len(fake_session.calls) == 2
 
 

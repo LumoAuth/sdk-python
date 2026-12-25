@@ -130,6 +130,7 @@ def test_require_returns_approved_by_user_id(client, fake_session, monkeypatch):
             "responded_at": "2026-10-26T00:00:00+00:00",
             "approved_by": {"user_id": 42},
         }),
+        FakeResponse(200, {"redeemed": True, "use": 1}),
     )
     result = client.approvals.require(**_approval_kwargs())
     assert result.status == "approved"

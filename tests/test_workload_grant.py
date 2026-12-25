@@ -359,8 +359,10 @@ def test_the_agent_reuses_the_token_it_holds(agent: LumoAuthAgent, fake_session:
 def test_the_agent_cannot_request_a_grant_when_it_cannot_sign_in(agent: LumoAuthAgent, fake_session: FakeSession) -> None:
     fake_session.queue(FakeResponse(401, {"error": "invalid_client"}))
 
-    with pytest.raises(LumoAuthConfigError):
+    # The error of the sign-in itself, and no grant request after it.
+    with pytest.raises(LumoAuthApiError) as caught:
         agent.request_workload_grant(AUDIENCE)
+    assert caught.value.status_code == 401
 
     assert len(fake_session.calls) == 1
 

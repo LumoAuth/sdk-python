@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Dict
 
+from lumoauth._decisions import is_allowed_answer
 from lumoauth._http import HttpClient
 from lumoauth.errors import LumoAuthValidationError
 
@@ -22,7 +23,7 @@ class ZanzibarResource:
 
     def check(self, object: str, relation: str, subject: str) -> bool:
         """Return ``True`` if the relationship exists (directly or inherited)."""
-        return bool(self.check_detailed(object, relation, subject).get("allowed", False))
+        return is_allowed_answer(self.check_detailed(object, relation, subject))
 
     def check_detailed(self, object: str, relation: str, subject: str) -> Dict[str, Any]:
         """Check a relationship tuple and return the full response dict."""
@@ -41,7 +42,7 @@ class ZanzibarResource:
         "object": ..., "relation": ..., "children": [...], "subjects": [...]}``.
 
         Expansion always reveals other subjects, so the server requires the
-        oracle privilege (the ``authz.check`` permission or the
+        oracle privilege (the
         ``authz:check`` scope); there is no self-service variant. A token
         that can only check itself gets a 403.
         """

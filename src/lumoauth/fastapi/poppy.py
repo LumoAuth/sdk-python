@@ -14,7 +14,7 @@ the protocol headers of each request to LumoAuth, and gives the route the
     lumo = LumoAuth(org_id="acme-corp",
                     client_id=os.environ["LUMOAUTH_CLIENT_ID"],
                     client_secret=os.environ["LUMOAUTH_CLIENT_SECRET"])
-    poppy = LumoAuthPoppy(lumo, public_origin=os.environ["PUBLIC_ORIGIN"])
+    poppy = LumoAuthPoppy(lumo, public_origin=os.environ["LUMOAUTH_POPPY_PUBLIC_ORIGIN"])
     poppy.install(app)
 
     @app.get("/api/orders")

@@ -39,6 +39,11 @@ def _client(**options) -> LumoAuth:
     return LumoAuth(**options)
 
 
+def _without_trace(headers):
+    """The headers without the W3C traceparent, which every request carries."""
+    return {name: value for name, value in headers.items() if name != "traceparent"}
+
+
 def test_register_with_an_initial_access_token(fake_session: FakeSession):
     fake_session.queue(FakeResponse(201, REGISTERED))
     reg = _client(api_key="lmk_not_sent").auth.register_client(METADATA, initial_access_token="iat_1")
@@ -63,9 +68,9 @@ def test_register_with_an_initial_access_token(fake_session: FakeSession):
 def test_register_with_the_api_key_and_with_nothing(fake_session: FakeSession):
     fake_session.queue(FakeResponse(201, REGISTERED), FakeResponse(201, REGISTERED))
     _client(api_key="lmk_admin").auth.register_client(METADATA)
-    assert fake_session.last[2]["headers"] == {"X-API-Key": "lmk_admin"}
+    assert _without_trace(fake_session.last[2]["headers"]) == {"X-API-Key": "lmk_admin"}
     _client(token_provider=lambda: "agent.token.not.sent").auth.register_client(METADATA)
-    assert fake_session.last[2]["headers"] == {}
+    assert _without_trace(fake_session.last[2]["headers"]) == {}
 
 
 def test_register_needs_metadata(fake_session: FakeSession):
@@ -99,11 +104,11 @@ def test_read_the_configuration_with_the_registration_access_token(fake_session:
     assert auth.get_client_configuration(CLIENT_ID, "rat_1") == stored
     method, url, kw = fake_session.last
     assert (method, url) == ("GET", f"{API}/connect/register/{CLIENT_ID}")
-    assert kw["headers"] == {"Authorization": "Bearer rat_1"}
+    assert _without_trace(kw["headers"]) == {"Authorization": "Bearer rat_1"}
 
     reg = ClientRegistration.from_answer(REGISTERED)
     auth.get_client_configuration(reg)
-    assert fake_session.last[2]["headers"] == {"Authorization": "Bearer rat_very_secret_value"}
+    assert _without_trace(fake_session.last[2]["headers"]) == {"Authorization": "Bearer rat_very_secret_value"}
 
 
 def test_read_on_a_custom_domain(fake_session: FakeSession):

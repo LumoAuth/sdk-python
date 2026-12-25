@@ -140,8 +140,9 @@ def test_secret_and_private_key_together_are_refused(monkeypatch: pytest.MonkeyP
 
 def test_agent_without_secret_or_key_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
     _clear_env(monkeypatch)
-    with pytest.raises(LumoAuthConfigError):
-        LumoAuthAgent(base_url=BASE, org_id=ORG, client_id=AGENT_ID)
+    agent = LumoAuthAgent(base_url=BASE, org_id=ORG, client_id=AGENT_ID)
+    with pytest.raises(LumoAuthConfigError, match="LUMOAUTH_AGENT_CLIENT_SECRET"):
+        agent.authenticate()
 
 
 def test_client_credentials_needs_exactly_one_method(fake_session: FakeSession) -> None:

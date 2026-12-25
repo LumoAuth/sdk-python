@@ -5,7 +5,9 @@ requests, signed authorization responses and dynamic client registration."""
 from __future__ import annotations
 
 import base64
+import json
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
@@ -36,7 +38,18 @@ if TYPE_CHECKING:  # pragma: no cover
 
 logger = logging.getLogger("lumoauth.auth")
 
-__all__ = ["AuthResource", "BackchannelAuthorization", "ClientRegistration", "DeviceAuthorization", "PushedAuthorizationRequest", "TokenIntrospection"]
+__all__ = [
+    "AuthResource",
+    "BackchannelAuthorization",
+    "ClientRegistration",
+    "DeviceAuthorization",
+    "IdentityAssertion",
+    "PushedAuthorizationRequest",
+    "TokenIntrospection",
+    "TransactionToken",
+    "UserAuthorization",
+    "UserAuthorizationPending",
+]
 
 DEVICE_CODE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
 CIBA_GRANT = "urn:openid:params:grant-type:ciba"
@@ -286,7 +299,96 @@ WORKLOAD_GRANT_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:wag"
 WORKLOAD_GRANT_ASSERTION_TYPE = "oauth-wag+jwt"
 WORKLOAD_GRANT_PROFILE = "urn:ietf:params:oauth:grant-profile:wag"
 
+#: Transaction tokens (draft-ietf-oauth-transaction-tokens): the
+#: ``requested_token_type`` of the request, and the ``typ`` header of a token.
+TRANSACTION_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:txn_token"
+TRANSACTION_TOKEN_TYP = "txn_token+jwt"
+#: Identity Assertion Authorization Grant (ID-JAG): the ``requested_token_type``
+#: of the request, and the ``typ`` header of an assertion.
+IDENTITY_ASSERTION_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:id-jag"
+IDENTITY_ASSERTION_TYP = "oauth-id-jag+jwt"
+IDENTITY_ASSERTION_GRANT_PROFILE = "urn:ietf:params:oauth:grant-profile:id-jag"
+
+_PURPOSE = re.compile(r"[\x21-\x7e]{1,64}")
 _LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
+
+
+@dataclass(frozen=True)
+class UserAuthorizationPending:
+    """The request of an agent still waits for an answer. Poll again after the interval.
+
+    ``slow_down`` is ``True`` when LumoAuth asked for a longer interval: add
+    5 seconds. ``description`` is LumoAuth's text, which says whether the
+    request waits for the user or for a reviewer.
+    """
+
+    slow_down: bool = False
+    description: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class UserAuthorization:
+    """The token that an agent got after a user approved its request (agent CIBA).
+
+    ``access_token`` is a short-lived JIT token for the approved
+    ``authorization_details``. There is no refresh token. The token is not
+    part of ``repr``.
+    """
+
+    access_token: str = field(repr=False)
+    token_type: str = "Bearer"
+    expires_in: Optional[int] = None
+    authorization_details: Tuple[Dict[str, Any], ...] = ()
+    jit_request_id: Optional[str] = None
+    task_id: Optional[str] = None
+    raw: Dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
+
+    @classmethod
+    def from_answer(cls, answer: Any) -> "UserAuthorization":
+        if not isinstance(answer, dict) or not isinstance(answer.get("access_token"), str) or not answer["access_token"]:
+            raise LumoAuthValidationError("unexpected answer to the authorization request: no access_token")
+        details = answer.get("authorization_details")
+        return cls(
+            access_token=answer["access_token"],
+            token_type=str(answer.get("token_type") or "Bearer"),
+            expires_in=_int_or_none(answer.get("expires_in")),
+            authorization_details=tuple(d for d in details if isinstance(d, dict)) if isinstance(details, list) else (),
+            jit_request_id=_str_or_none(answer.get("jit_request_id")),
+            task_id=_str_or_none(answer.get("task_id")),
+            raw=dict(answer),
+        )
+
+
+@dataclass(frozen=True)
+class TransactionToken:
+    """Answer of :meth:`AuthResource.request_transaction_token`.
+
+    ``token`` is a signed JWT with ``typ`` ``txn_token+jwt``. It is not an
+    access token: pass it to the services behind the entry service, which
+    check it with :func:`lumoauth.verify_transaction_token`. It is not part
+    of ``repr``.
+    """
+
+    token: str = field(repr=False)
+    expires_in: Optional[int] = None
+    issued_token_type: str = TRANSACTION_TOKEN_TYPE
+
+
+@dataclass(frozen=True)
+class IdentityAssertion:
+    """Answer of :meth:`AuthResource.request_identity_assertion`.
+
+    ``assertion`` is a signed JWT with ``typ`` ``oauth-id-jag+jwt``. It is a
+    grant and not an access token: present it once, within five minutes, at
+    the authorization server that ``audience`` names
+    (:meth:`AuthResource.redeem_identity_assertion`). It is not part of
+    ``repr``.
+    """
+
+    assertion: str = field(repr=False)
+    expires_in: Optional[int] = None
+    scope: Optional[str] = None
+    audience: str = ""
 
 
 @dataclass(frozen=True)
@@ -859,6 +961,256 @@ class AuthResource:
             auth=False,
             dpop=dpop,
             allow_redirects=False,
+        )
+
+    # ── Transaction tokens ────────────────────────────────────────────
+
+    def request_transaction_token(
+        self,
+        subject_token: str,
+        *,
+        purpose: Optional[str] = None,
+        scopes: Union[str, Sequence[str], None] = None,
+        subject_token_type: str = ACCESS_TOKEN_TYPE,
+        client_id: Optional[str] = None,
+        client_secret: Optional[str] = None,
+        client_assertion: Optional[ClientAssertion] = None,
+        client_auth_method: str = "client_secret_basic",
+        client_attestation: Optional[Any] = None,
+        dpop: Optional["DpopProofSigner"] = None,
+    ) -> TransactionToken:
+        """Exchange the token of an incoming request for a transaction token.
+
+        The entry service of a call chain makes this call. The transaction
+        token lasts 300 seconds and carries the user, the scope, the purpose
+        and the requesting workload to the services behind it. They check it
+        with :func:`lumoauth.verify_transaction_token`.
+
+        Args:
+            subject_token: The token of the incoming request.
+            purpose: What the transaction is for, such as
+                ``"schedule-meeting"``: 1 to 64 printable ASCII characters
+                without a space.
+            scopes: Fewer scopes than the subject token holds. Without it the
+                transaction token carries the scope of the subject token.
+            subject_token_type: ``ACCESS_TOKEN_TYPE`` (default),
+                ``ID_TOKEN_TYPE`` or ``JWT_TOKEN_TYPE``.
+            client_id, client_secret, client_assertion, client_attestation,
+            client_auth_method: The application that makes the call, as in
+                :meth:`token_exchange`. Default: the client ID and secret of
+                the client.
+
+        Raises:
+            LumoAuthValidationError: An empty subject token, a refresh token
+                as subject, or a malformed purpose (no request is sent). Also
+                for an answer that is not a transaction token.
+            LumoAuthConfigError: No client ID is configured.
+            LumoAuthApiError: ``invalid_request`` (the organization has not
+                switched transaction tokens on), ``unauthorized_client``,
+                ``invalid_scope``.
+        """
+        if not isinstance(subject_token, str) or not subject_token:
+            raise LumoAuthValidationError("subject_token is required: the token of the incoming request")
+        if subject_token_type not in (ACCESS_TOKEN_TYPE, ID_TOKEN_TYPE, JWT_TOKEN_TYPE):
+            raise LumoAuthValidationError(
+                "subject_token_type must be ACCESS_TOKEN_TYPE, ID_TOKEN_TYPE or JWT_TOKEN_TYPE: "
+                "a refresh token cannot become a transaction token"
+            )
+        if purpose is not None and (not isinstance(purpose, str) or _PURPOSE.fullmatch(purpose) is None):
+            raise LumoAuthValidationError(
+                "purpose must be 1 to 64 printable ASCII characters without a space"
+            )
+        data: Dict[str, str] = {
+            "grant_type": TOKEN_EXCHANGE_GRANT,
+            "subject_token": subject_token,
+            "subject_token_type": subject_token_type,
+            "requested_token_type": TRANSACTION_TOKEN_TYPE,
+        }
+        if purpose:
+            data["purpose"] = purpose
+        scope = _grant_scope(scopes)
+        if scope:
+            data["azd"] = json.dumps({"scope": scope}, separators=(",", ":"))
+        build = self._client_auth(
+            client_id=client_id,
+            client_secret=client_secret,
+            client_assertion=client_assertion,
+            client_attestation=client_attestation,
+            method=client_auth_method,
+        )
+        answer = self._token_request(data, dpop=dpop, apply=build)
+        token = answer.get("access_token") if isinstance(answer, dict) else None
+        if not isinstance(token, str) or not token or answer.get("issued_token_type") != TRANSACTION_TOKEN_TYPE:
+            raise LumoAuthValidationError(
+                "unexpected answer to a transaction token request: no token of type " + TRANSACTION_TOKEN_TYPE
+            )
+        return TransactionToken(token=token, expires_in=_int_or_none(answer.get("expires_in")))
+
+    # ── Identity Assertion Authorization Grant (ID-JAG) ───────────────
+
+    def request_identity_assertion(
+        self,
+        id_token: str,
+        audience: str,
+        *,
+        scopes: Union[str, Sequence[str], None] = None,
+        resource: Optional[str] = None,
+        client_id: Optional[str] = None,
+        client_secret: Optional[str] = None,
+        client_assertion: Optional[ClientAssertion] = None,
+        client_auth_method: str = "client_secret_basic",
+        client_attestation: Optional[Any] = None,
+    ) -> IdentityAssertion:
+        """Exchange the user's ID token for an assertion for another application's authorization server.
+
+        This is the call of the requesting application at the identity
+        provider (Cross App Access). The answer names the user at one other
+        authorization server. The application presents it there
+        (:meth:`redeem_identity_assertion`) and gets an access token, with no
+        second consent screen.
+
+        Args:
+            id_token: The user's ID token from this organization.
+            audience: The issuer of the other authorization server, exactly
+                as its discovery document publishes it. The SDK sends it
+                unchanged: a trailing slash counts.
+            scopes: The scopes to ask for at that server.
+            resource: The one API or MCP server that the access token is for.
+            client_id, client_secret, client_assertion, client_attestation,
+            client_auth_method: The application that makes the call. Default:
+                the client ID and secret of the client.
+
+        Raises:
+            LumoAuthValidationError: An empty ID token or audience (no request
+                is sent), or an answer that is not an assertion.
+            LumoAuthConfigError: The client has no credential.
+            LumoAuthApiError: ``invalid_target`` (no policy for the audience),
+                ``invalid_scope``, ``invalid_grant``, ``unauthorized_client``,
+                ``access_denied``.
+        """
+        if not isinstance(id_token, str) or not id_token:
+            raise LumoAuthValidationError("id_token is required: the user's ID token")
+        if not isinstance(audience, str) or not audience:
+            raise LumoAuthValidationError(
+                "audience is required: the issuer of the other authorization server"
+            )
+        if resource is not None and (not isinstance(resource, str) or not resource):
+            raise LumoAuthValidationError("resource must be a non-empty string")
+        build = self._credentialed_client(
+            client_id, client_secret, client_assertion, client_attestation, client_auth_method
+        )
+        data: Dict[str, str] = {
+            "grant_type": TOKEN_EXCHANGE_GRANT,
+            "requested_token_type": IDENTITY_ASSERTION_TOKEN_TYPE,
+            "subject_token": id_token,
+            "subject_token_type": ID_TOKEN_TYPE,
+            "audience": audience,
+        }
+        scope = _grant_scope(scopes)
+        if scope:
+            data["scope"] = scope
+        if resource:
+            data["resource"] = resource
+        answer = self._token_request(data, apply=build)
+        assertion = answer.get("access_token") if isinstance(answer, dict) else None
+        if (
+            not isinstance(assertion, str)
+            or not assertion
+            or answer.get("issued_token_type") != IDENTITY_ASSERTION_TOKEN_TYPE
+        ):
+            raise LumoAuthValidationError(
+                "unexpected answer to an identity assertion request: no assertion of type "
+                + IDENTITY_ASSERTION_TOKEN_TYPE
+            )
+        return IdentityAssertion(
+            assertion=assertion,
+            expires_in=_int_or_none(answer.get("expires_in")),
+            scope=_str_or_none(answer.get("scope")),
+            audience=audience,
+        )
+
+    def redeem_identity_assertion(
+        self,
+        assertion: Union[str, IdentityAssertion],
+        *,
+        scopes: Union[str, Sequence[str], None] = None,
+        client_id: Optional[str] = None,
+        client_secret: Optional[str] = None,
+        client_assertion: Optional[ClientAssertion] = None,
+        client_auth_method: str = "client_secret_basic",
+        client_attestation: Optional[Any] = None,
+        dpop: Optional["DpopProofSigner"] = None,
+    ) -> Dict[str, Any]:
+        """Present an identity assertion at this organization and get an access token.
+
+        This is the call at the authorization server that the assertion
+        names: the organization of this client. The application authenticates
+        with its own credentials at this organization. The answer never has a
+        refresh token: when the access token expires, request a new assertion
+        and redeem it.
+
+        An assertion works once and lasts five minutes. The SDK does not
+        cache it, and it does not repeat the call after an error.
+
+        Args:
+            assertion: The assertion, or the :class:`IdentityAssertion`.
+            scopes: Fewer scopes than the assertion carries.
+            dpop: A :class:`~lumoauth.dpop.DpopProofSigner`. The access token
+                is then bound to its key.
+
+        Returns:
+            The token answer: ``access_token``, ``token_type``,
+            ``expires_in`` and ``scope``.
+
+        Raises:
+            LumoAuthValidationError: An empty assertion (no request is sent),
+                or an answer without an access token.
+            LumoAuthConfigError: The client has no credential.
+            LumoAuthApiError: ``invalid_grant`` (a replayed or expired
+                assertion, an unknown issuer, a user who cannot be matched),
+                ``invalid_scope``, ``unauthorized_client``, ``access_denied``.
+        """
+        value = assertion.assertion if isinstance(assertion, IdentityAssertion) else assertion
+        if not isinstance(value, str) or not value:
+            raise LumoAuthValidationError("assertion is required: the identity assertion")
+        build = self._credentialed_client(
+            client_id, client_secret, client_assertion, client_attestation, client_auth_method
+        )
+        data: Dict[str, str] = {"grant_type": JWT_BEARER_GRANT, "assertion": value}
+        scope = _grant_scope(scopes)
+        if scope:
+            data["scope"] = scope
+        answer = self._token_request(data, dpop=dpop, apply=build)
+        if not isinstance(answer, dict) or not isinstance(answer.get("access_token"), str) or not answer["access_token"]:
+            raise LumoAuthValidationError("unexpected answer to an identity assertion: no access_token")
+        result = dict(answer)
+        # This grant gives no refresh token: the member is always present and empty.
+        result["refresh_token"] = None
+        return result
+
+    def _credentialed_client(
+        self,
+        client_id: Optional[str],
+        client_secret: Optional[str],
+        client_assertion: Optional[ClientAssertion],
+        client_attestation: Optional[Any],
+        method: str,
+    ) -> Callable[[Dict[str, str]], Optional[Dict[str, str]]]:
+        """Client authentication for a call that a public client cannot make."""
+        has_own = client_secret or client_assertion is not None or client_attestation is not None
+        uses_configured = client_id is None and self._client_secret
+        if not has_own and not uses_configured:
+            raise LumoAuthConfigError(
+                "This call needs a client credential. Create the client with "
+                "LumoAuth(client_id=..., client_secret=...) (LUMOAUTH_CLIENT_ID, LUMOAUTH_CLIENT_SECRET), "
+                "or pass client_assertion=."
+            )
+        return self._client_auth(
+            client_id=client_id,
+            client_secret=client_secret,
+            client_assertion=client_assertion,
+            client_attestation=client_attestation,
+            method=method,
         )
 
     def revoke(
@@ -1537,7 +1889,7 @@ class AuthResource:
             else:
                 (sleep or time.sleep)(wait)
             try:
-                return self._token_request(dict(grant), dpop=dpop, apply=build)
+                answer = self._token_request(dict(grant), dpop=dpop, apply=build)
             except LumoAuthApiError as exc:
                 if exc.code == "authorization_pending":
                     continue
@@ -1549,6 +1901,11 @@ class AuthResource:
                 if exc.code == "expired_token":
                     raise LumoAuthApprovalTimeoutError(exc.message or f"The {what} expired.") from exc
                 raise
+            # Only an answer with a token is a success: the wait never ends
+            # with a value that the caller would have to interpret.
+            if not isinstance(answer, dict) or not isinstance(answer.get("access_token"), str) or not answer["access_token"]:
+                raise LumoAuthValidationError(f"unexpected answer to the {what}: no access_token")
+            return answer
 
     def _client_auth(
         self,

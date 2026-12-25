@@ -72,6 +72,7 @@ class AAuthClient:
         skip_cert_validation: bool = False,
         custom_domain: str | None = None,
         issuer: str | None = None,
+        traceparent_provider: Any = None,
     ) -> None:
         """Create an AAuth client.
 
@@ -93,24 +94,27 @@ class AAuthClient:
                 is the ``iss`` of AAuth tokens and the audience that the
                 agent addresses. Without it :meth:`get_issuer` finds it.
 
+            traceparent_provider: A function without arguments that returns
+                the W3C ``traceparent`` to send to LumoAuth, or ``None``. It
+                is called for each request (see :mod:`lumoauth.trace`).
+
         Raises:
             LumoAuthConfigError: ``custom_domain`` or ``issuer`` is malformed.
         """
-        import os
-
+        from lumoauth._env import env
         from lumoauth._routes import normalize_custom_domain
 
         self.agent_identifier = agent_identifier
         self.kid = kid
+        #: Called for each request to LumoAuth; gives the ``traceparent`` to send, or ``None``.
+        self.traceparent_provider = traceparent_provider
         #: The custom domain as ``https://<host>[:port]``, or ``None``.
         self.custom_domain: str | None = normalize_custom_domain(
             custom_domain
-        ) or normalize_custom_domain(os.environ.get("LUMOAUTH_CUSTOM_DOMAIN"))
+        ) or normalize_custom_domain(env("LUMOAUTH_CUSTOM_DOMAIN"))
         # A custom domain that is set wins over the base URL.
-        self.base_url: str = self.custom_domain or base_url or os.environ.get(
-            "LUMOAUTH_URL", "https://app.lumoauth.dev"
-        )
-        self.org_id: str = org_id or os.environ.get("LUMOAUTH_ORG_ID", "")
+        self.base_url: str = self.custom_domain or base_url or env("LUMOAUTH_URL") or "https://app.lumoauth.dev"
+        self.org_id: str = org_id or env("LUMOAUTH_ORG_ID") or ""
         self._verify_tls: bool = not skip_cert_validation
         if issuer is not None and (
             not isinstance(issuer, str) or not issuer.startswith(("https://", "http://"))
@@ -340,9 +344,10 @@ class AAuthClient:
         url = self._token_url()
         body_bytes = json.dumps(body_dict).encode()
         # agent_token rides in Agent-Auth; sign_request also emits Content-Type.
-        headers = self.sign_request("POST", url, body=body_bytes, agent_token=agent_token)
+        headers = self._traced(self.sign_request("POST", url, body=body_bytes, agent_token=agent_token))
+        # The signature covers this address, so a redirect cannot be followed.
         resp = requests.post(url, headers=headers, data=body_bytes, timeout=timeout,
-                             verify=self._verify_tls)
+                             verify=self._verify_tls, allow_redirects=False)
 
         if resp.status_code == 200:
             data = resp.json()
@@ -413,9 +418,10 @@ class AAuthClient:
         }
         url = self._token_url()
         body_bytes = json.dumps(body_dict).encode()
-        headers = self.sign_request("POST", url, body=body_bytes, agent_token=agent_token)
+        headers = self._traced(self.sign_request("POST", url, body=body_bytes, agent_token=agent_token))
+        # The signature covers this address, so a redirect cannot be followed.
         resp = requests.post(url, headers=headers, data=body_bytes, timeout=timeout,
-                             verify=self._verify_tls)
+                             verify=self._verify_tls, allow_redirects=False)
 
         if resp.status_code != 200:
             raise LumoAuthApiError(
@@ -469,9 +475,10 @@ class AAuthClient:
 
         url = self._token_url()
         body_bytes = json.dumps(body_dict).encode()
-        headers = self.sign_request("POST", url, body=body_bytes, agent_token=agent_token)
+        headers = self._traced(self.sign_request("POST", url, body=body_bytes, agent_token=agent_token))
+        # The signature covers this address, so a redirect cannot be followed.
         resp = requests.post(url, headers=headers, data=body_bytes, timeout=timeout,
-                             verify=self._verify_tls)
+                             verify=self._verify_tls, allow_redirects=False)
 
         if resp.status_code != 200:
             raise LumoAuthApiError(
@@ -509,6 +516,9 @@ class AAuthClient:
             auth_token: AAuth access token.
             data: JSON body (for POST/PUT).
             timeout: HTTP timeout.
+
+        A redirect is not followed, because the signature covers ``url``.
+        The redirect answer is returned as it is.
         """
         body_bytes = json.dumps(data).encode() if data else b""
         authorization = f"Bearer {auth_token}"
@@ -516,10 +526,24 @@ class AAuthClient:
 
         headers: dict[str, str] = {"Authorization": authorization, **sig_headers}
 
+        # The signature covers this address: a second request to the address
+        # of a redirect would carry a signature that no server accepts.
         return requests.request(
             method, url, headers=headers, data=body_bytes, timeout=timeout,
-            verify=self._verify_tls,
+            verify=self._verify_tls, allow_redirects=False,
         )
+
+    def _traced(self, headers: dict[str, str]) -> dict[str, str]:
+        """Add the W3C ``traceparent`` header to a request to LumoAuth.
+
+        The header is added after the signature was made: an AAuth HTTP
+        message signature does not cover it.
+        """
+        from lumoauth.trace import TRACEPARENT_HEADER, resolve_traceparent
+
+        if not any(name.lower() == TRACEPARENT_HEADER for name in headers):
+            headers[TRACEPARENT_HEADER] = resolve_traceparent(None, self.traceparent_provider)
+        return headers
 
     # =========================================================================
     # Discovery
@@ -542,7 +566,7 @@ class AAuthClient:
             "aauth.issuerMetadata", custom_domain=self.custom_domain is not None, org_id=self.org_id
         )
         resp = requests.get(
-            f"{self.base_url}{path}", timeout=timeout,
+            f"{self.base_url}{path}", timeout=timeout, headers=self._traced({}),
             verify=self._verify_tls,
         )
         resp.raise_for_status()

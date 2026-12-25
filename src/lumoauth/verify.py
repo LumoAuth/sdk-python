@@ -25,9 +25,10 @@ Needs ``cryptography``: ``pip install "lumoauth[verify]"``.
 from __future__ import annotations
 
 import re
+import logging
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol, Tuple
 from urllib.parse import unquote
 
@@ -60,17 +61,36 @@ __all__ = [
     "JwksCache",
     "ReplayCache",
     "org_id_from_issuer",
+    "TransactionTokenClaims",
+    "TransactionTokenVerifier",
     "verify_access_token",
     "verify_jit_token",
+    "verify_transaction_token",
 ]
 
 _AT_JWT_TYPES = ("at+jwt", "application/at+jwt")
 _TOKEN_ALGS = frozenset(a for a in ASYMMETRIC_ALGS if a != "EdDSA")
-_DEFAULT_PROOF_MAX_AGE = 300  # seconds a DPoP proof may be old (server uses 300)
+# The rules of a DPoP proof (sdk-contract/vectors/dpop-proof.json).
+_DEFAULT_PROOF_MAX_AGE = 60  # seconds a DPoP proof may be old
+_PROOF_MAX_AGE_LIMIT = 300  # the most that an option may allow (LumoAuth's own value)
+_PROOF_FUTURE_SKEW = 60  # the most seconds that a proof's iat may be ahead
+_JTI_MIN_CHARACTERS = 16
+_JTI_MAX_CHARACTERS = 512
+
+
+def _checked_proof_max_age(value: Any) -> float:
+    """``proof_max_age`` as a number above 0 and at most 300. A higher value never widens the window."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value <= _PROOF_MAX_AGE_LIMIT:
+        raise LumoAuthConfigError(
+            f"proof_max_age must be a number of seconds above 0 and at most {_PROOF_MAX_AGE_LIMIT}"
+        )
+    return float(value)
 _DEFAULT_JWKS_TTL = 3600
 _MIN_REFETCH_INTERVAL = 30  # unknown-kid refetch rate limit (seconds)
 
 Fetch = Callable[[str], Any]
+
+logger = logging.getLogger("lumoauth.verify")
 
 
 # ── Results ──────────────────────────────────────────────────────────
@@ -96,6 +116,9 @@ class AccessTokenClaims:
     token_use: Optional[str] = None
     claims: Dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
     header: Dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
+    #: The verified token itself, for a call that the API makes as the caller.
+    #: It is not part of ``repr``.
+    token: str = field(default="", repr=False, compare=False)
 
     # ── scopes ─────────────────────────────────────────────────────────
 
@@ -122,6 +145,14 @@ class AccessTokenClaims:
         are different: :meth:`has_scope` compares them exactly.
         """
         return any_capability_covers(self.capabilities, capability)
+
+    @property
+    def roles(self) -> Tuple[str, ...]:
+        """The ``roles`` claim, when the token carries one. Otherwise empty."""
+        roles = self.claims.get("roles")
+        if isinstance(roles, list):
+            return tuple(r for r in roles if isinstance(r, str))
+        return ()
 
     # ── identity ───────────────────────────────────────────────────────
 
@@ -429,12 +460,19 @@ class AccessTokenVerifier:
             defaults to the SDK's HTTP client.
         jwks_uri: Skip discovery and fetch this URL.
         clock_skew: Seconds of leeway on ``exp`` / ``nbf`` and on a proof's
-            ``iat`` in the future (default 60).
+            ``iat`` in the future (default 60). For a proof the leeway is
+            at most 60 seconds, also when this value is higher.
         require_dpop: Refuse tokens that are not DPoP-bound.
         replay_cache: Where DPoP ``jti`` values are remembered; defaults to
-            a process-local cache.
+            a process-local cache. Each value is kept for ``proof_max_age``
+            plus the leeway. A proof is refused when the cache raises.
         proof_max_age: Seconds a DPoP proof's ``iat`` may lie in the past
-            (default 300).
+            (default 60). The highest value is 300, which is LumoAuth's own
+            limit; a higher value raises ``LumoAuthConfigError``.
+        exact_typ: Accept only the header ``typ`` value ``at+jwt``. By
+            default the long form ``application/at+jwt`` and another case
+            are accepted too. ``lumoauth.fastapi.require_access_token`` sets
+            this option.
         clock: Time source for tests.
     """
 
@@ -454,6 +492,7 @@ class AccessTokenVerifier:
         verify_tls: bool = True,
         clock: Callable[[], float] = time.time,
         custom_domain: Optional[str] = None,
+        exact_typ: bool = False,
     ) -> None:
         issuer, metadata_base = resolve_issuer(issuer, custom_domain)
         if not isinstance(resource, str) or not resource:
@@ -464,7 +503,8 @@ class AccessTokenVerifier:
         self.resource = resource
         self.clock_skew = float(clock_skew)
         self.require_dpop = require_dpop
-        self.proof_max_age = float(proof_max_age)
+        self.proof_max_age = _checked_proof_max_age(proof_max_age)
+        self.exact_typ = bool(exact_typ)
         self._clock = clock
         self._replay: ReplayCache = replay_cache if replay_cache is not None else InMemoryReplayCache()
         self.jwks = JwksCache(
@@ -495,9 +535,11 @@ class AccessTokenVerifier:
             raise LumoAuthTokenError(f"malformed access token: {exc.message}", "TOKEN_MALFORMED") from exc
 
         self._check_header(header)
+        if self.exact_typ and header.get("typ") != "at+jwt":
+            raise LumoAuthTokenError("token typ must be exactly at+jwt", "TOKEN_WRONG_TYPE")
         key = self.jwks.key_for(header.get("kid"), now=current)
         self._check_signature(header, key, signing_input, signature)
-        claims = self._check_claims(payload, header, current)
+        claims = replace(self._check_claims(payload, header, current), token=token)
 
         if dpop is not None and dpop.scheme.lower() == DPOP_SCHEME.lower() and not claims.is_dpop_bound:
             raise LumoAuthTokenError(
@@ -678,6 +720,10 @@ class AccessTokenVerifier:
         jti = proof_claims.get("jti")
         if not isinstance(jti, str) or not jti:
             raise bad("DPoP proof has no jti")
+        if not _JTI_MIN_CHARACTERS <= len(jti) <= _JTI_MAX_CHARACTERS:
+            raise bad(
+                f"DPoP proof jti must have {_JTI_MIN_CHARACTERS} to {_JTI_MAX_CHARACTERS} characters"
+            )
         htm = proof_claims.get("htm")
         if not isinstance(htm, str) or htm.upper() != dpop.method.upper():
             raise bad(f"DPoP proof htm {htm!r} does not match the request method")
@@ -691,16 +737,28 @@ class AccessTokenVerifier:
         iat = proof_claims.get("iat")
         if not isinstance(iat, (int, float)) or isinstance(iat, bool):
             raise bad("DPoP proof has no iat")
-        if iat > now + self.clock_skew:
+        # The attributes can be set after the verifier was made: neither
+        # value widens the window beyond the rule.
+        future_skew = min(max(self.clock_skew, 0.0), _PROOF_FUTURE_SKEW)
+        max_age = min(max(self.proof_max_age, 0.0), _PROOF_MAX_AGE_LIMIT)
+        if iat > now + future_skew:
             raise bad("DPoP proof iat is in the future")
-        if iat < now - self.proof_max_age:
+        if iat < now - max_age:
             raise bad("DPoP proof is too old")
         if proof_claims.get("ath") != access_token_hash(token):
             raise bad("DPoP proof ath does not match the presented token")
         if dpop.nonce is not None and proof_claims.get("nonce") != dpop.nonce:
             raise bad("DPoP proof nonce is missing or stale", "DPOP_USE_NONCE")
 
-        if self._replay.check_and_add(f"{thumbprint}:{jti}", self.proof_max_age + self.clock_skew):
+        # The record lives for the whole time in which the proof could be
+        # accepted again: its age plus the leeway for an iat that was ahead.
+        try:
+            seen = self._replay.check_and_add(f"{thumbprint}:{jti}", max_age + future_skew)
+        except Exception as exc:  # noqa: BLE001 - a cache that cannot record refuses the proof
+            logger.warning("The DPoP replay cache failed (%s): the proof is refused", type(exc).__name__)
+            raise bad("the DPoP proof could not be recorded, so it is refused") from None
+        if seen is not False:
+            # Only an answer of exactly False says that the jti is new.
             raise bad("DPoP proof jti was already used", "DPOP_REPLAYED")
 
 
@@ -723,6 +781,7 @@ def verify_access_token(
     replay_cache: Optional[ReplayCache] = None,
     now: Optional[float] = None,
     custom_domain: Optional[str] = None,
+    proof_max_age: float = _DEFAULT_PROOF_MAX_AGE,
 ) -> AccessTokenClaims:
     """Verify a LumoAuth access token for *resource*.
 
@@ -747,11 +806,15 @@ def verify_access_token(
             DPoP-bound.
         replay_cache: A :class:`ReplayCache` for DPoP ``jti`` values.
         now: Override the clock (tests).
+        proof_max_age: Seconds that a DPoP proof may be old (default 60, at
+            most 300).
 
     Raises:
         LumoAuthTokenError: The token or its DPoP proof is not acceptable;
             ``code`` says why.
+        LumoAuthConfigError: A ``proof_max_age`` above 300.
     """
+    proof_max_age = _checked_proof_max_age(proof_max_age)
     if jwks is not None or fetch is not None or replay_cache is not None:
         verifier = AccessTokenVerifier(
             issuer,
@@ -762,9 +825,12 @@ def verify_access_token(
             require_dpop=require_dpop,
             replay_cache=replay_cache,
             custom_domain=custom_domain,
+            proof_max_age=proof_max_age,
         )
     else:
-        key = (*resolve_issuer(issuer, custom_domain), resource, require_dpop)
+        # The age is part of the key: a replay record must live as long as
+        # the longest window of the verifier that wrote it.
+        key = (*resolve_issuer(issuer, custom_domain), resource, require_dpop, proof_max_age)
         with _verifiers_lock:
             verifier = _verifiers.get(key)
             if verifier is None:
@@ -774,10 +840,195 @@ def verify_access_token(
                     clock_skew=clock_skew,
                     require_dpop=require_dpop,
                     custom_domain=custom_domain,
+                    proof_max_age=proof_max_age,
                 )
                 _verifiers[key] = verifier
         verifier.clock_skew = float(clock_skew)
     return verifier.verify(token, dpop=dpop, now=now)
+
+
+# ── Transaction tokens ───────────────────────────────────────────────
+
+TRANSACTION_TOKEN_TYP = "txn_token+jwt"
+TRANSACTION_TOKEN_AUDIENCE_SUFFIX = "/txn"
+
+
+@dataclass(frozen=True)
+class TransactionTokenClaims:
+    """The verified claims of a transaction token."""
+
+    txn: str
+    sub: str
+    iss: str
+    aud: str
+    exp: int
+    iat: Optional[int] = None
+    purp: Optional[str] = None
+    azd: Dict[str, Any] = field(default_factory=dict)
+    req_ctx: Dict[str, Any] = field(default_factory=dict)
+    claims: Dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
+
+    @property
+    def scopes(self) -> Tuple[str, ...]:
+        """The scope values of ``azd.scope``."""
+        scope = self.azd.get("scope")
+        return tuple(scope.split()) if isinstance(scope, str) else ()
+
+    @property
+    def requesting_workload(self) -> Optional[str]:
+        """``req_ctx.req_wl``: the workload that asked for the token."""
+        value = self.req_ctx.get("req_wl")
+        return value if isinstance(value, str) else None
+
+
+class TransactionTokenVerifier:
+    """Verifies transaction tokens of one organization in an internal service.
+
+    Args:
+        issuer: The organization issuer. Leave it out with ``custom_domain``.
+        custom_domain: The organization's own domain.
+        jwks: A JWKS document to use in place of a fetch (tests, pinning).
+        fetch: ``fetch(url) -> dict`` for the discovery document and the keys.
+        clock_skew: Seconds of leeway on ``exp``, ``iat`` and ``nbf``, at most 60.
+    """
+
+    def __init__(
+        self,
+        issuer: Optional[str] = None,
+        *,
+        custom_domain: Optional[str] = None,
+        jwks: Optional[Mapping[str, Any]] = None,
+        fetch: Optional[Fetch] = None,
+        jwks_uri: Optional[str] = None,
+        clock_skew: float = 60,
+        verify_tls: bool = True,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        issuer, metadata_base = resolve_issuer(issuer, custom_domain)
+        if isinstance(clock_skew, bool) or not isinstance(clock_skew, (int, float)) or not 0 <= clock_skew <= 60:
+            raise LumoAuthConfigError("clock_skew must be 0 to 60 seconds")
+        self.issuer = issuer
+        self.audience = issuer + TRANSACTION_TOKEN_AUDIENCE_SUFFIX
+        self.clock_skew = float(clock_skew)
+        self._clock = clock
+        self.jwks = JwksCache(
+            issuer, jwks=jwks, fetch=fetch, jwks_uri=jwks_uri, verify_tls=verify_tls, metadata_base=metadata_base
+        )
+
+    def verify(self, token: str, *, now: Optional[float] = None) -> TransactionTokenClaims:
+        """Verify *token*; return its claims or raise :class:`LumoAuthTokenError`.
+
+        No step can be switched off. A failure never returns partial claims.
+        """
+        current = self._clock() if now is None else now
+        if not isinstance(token, str) or not token:
+            raise LumoAuthTokenError("no transaction token", "TOKEN_MISSING")
+        try:
+            header, payload, signing_input, signature = split_jws(token)
+        except LumoAuthValidationError as exc:
+            raise LumoAuthTokenError(f"malformed transaction token: {exc.message}", "TOKEN_MALFORMED") from exc
+        if header.get("typ") != TRANSACTION_TOKEN_TYP:
+            raise LumoAuthTokenError(
+                f"token typ must be exactly {TRANSACTION_TOKEN_TYP}", "TOKEN_WRONG_TYPE"
+            )
+        alg = header.get("alg")
+        if alg not in _TOKEN_ALGS:
+            raise LumoAuthTokenError(f"token alg {alg!r} is not allowed (RS*/PS*/ES* only)", "TOKEN_BAD_ALG")
+        key = self.jwks.key_for(header.get("kid"), now=current)
+        AccessTokenVerifier._check_signature(header, key, signing_input, signature)
+
+        iss = payload.get("iss")
+        if not isinstance(iss, str) or iss != self.issuer:
+            raise LumoAuthTokenError(f"token issuer {iss!r} is not {self.issuer!r}", "TOKEN_WRONG_ISSUER")
+        aud = payload.get("aud")
+        # LumoAuth signs the audience as one string: a list is refused.
+        if not isinstance(aud, str) or aud != self.audience:
+            raise LumoAuthTokenError(
+                f"token audience is not {self.audience!r}", "TOKEN_WRONG_AUDIENCE"
+            )
+
+        def number(name: str, required: bool) -> Optional[float]:
+            value = payload.get(name)
+            if value is None and not required:
+                return None
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise LumoAuthTokenError(f"token has no valid {name} claim", "TOKEN_MISSING_CLAIM")
+            return value
+
+        exp = number("exp", True)
+        assert exp is not None
+        if current - self.clock_skew >= exp:
+            raise LumoAuthTokenError("the transaction token has expired", "TOKEN_EXPIRED")
+        iat = number("iat", False)
+        if iat is not None and iat > current + self.clock_skew:
+            raise LumoAuthTokenError("the transaction token was issued in the future (iat)", "TOKEN_NOT_YET_VALID")
+        nbf = number("nbf", False)
+        if nbf is not None and nbf > current + self.clock_skew:
+            raise LumoAuthTokenError("the transaction token is not valid yet (nbf)", "TOKEN_NOT_YET_VALID")
+
+        txn, sub = payload.get("txn"), payload.get("sub")
+        if not isinstance(txn, str) or not txn or not isinstance(sub, str) or not sub:
+            raise LumoAuthTokenError("the transaction token has no txn or no sub claim", "TOKEN_MISSING_CLAIM")
+        purp = payload.get("purp")
+        return TransactionTokenClaims(
+            txn=txn,
+            sub=sub,
+            iss=iss,
+            aud=aud,
+            exp=int(exp),
+            iat=int(iat) if iat is not None else None,
+            purp=purp if isinstance(purp, str) else None,
+            azd=dict(payload["azd"]) if isinstance(payload.get("azd"), dict) else {},
+            req_ctx=dict(payload["req_ctx"]) if isinstance(payload.get("req_ctx"), dict) else {},
+            claims=dict(payload),
+        )
+
+
+_txn_verifiers: Dict[Tuple[str, str], TransactionTokenVerifier] = {}
+
+
+def verify_transaction_token(
+    token: str,
+    *,
+    issuer: Optional[str] = None,
+    custom_domain: Optional[str] = None,
+    jwks: Optional[Mapping[str, Any]] = None,
+    fetch: Optional[Fetch] = None,
+    clock_skew: float = 60,
+    now: Optional[float] = None,
+) -> TransactionTokenClaims:
+    """Verify a transaction token in an internal service and return its claims.
+
+    The checks, in this order: three parts; header ``typ`` exactly
+    ``txn_token+jwt``; an asymmetric algorithm; the signature, with the
+    organization's key; ``iss`` is the issuer; ``aud`` is exactly the issuer
+    followed by ``/txn``; ``exp`` in the future, and ``iat`` and ``nbf`` not
+    in the future, with at most 60 seconds of leeway. An access token is not
+    a transaction token: it is refused here, and
+    :func:`verify_access_token` refuses a transaction token.
+
+    With the default fetcher and no ``jwks``, one verifier and its key cache
+    are kept for each issuer.
+
+    Raises:
+        LumoAuthTokenError: The token failed a check. ``code`` names it.
+        LumoAuthConfigError: No issuer, or a ``clock_skew`` above 60.
+    """
+    if jwks is not None or fetch is not None:
+        verifier = TransactionTokenVerifier(
+            issuer, custom_domain=custom_domain, jwks=jwks, fetch=fetch, clock_skew=clock_skew
+        )
+    else:
+        key = resolve_issuer(issuer, custom_domain)
+        with _verifiers_lock:
+            verifier = _txn_verifiers.get(key)
+            if verifier is None:
+                verifier = TransactionTokenVerifier(issuer, custom_domain=custom_domain, clock_skew=clock_skew)
+                _txn_verifiers[key] = verifier
+        if isinstance(clock_skew, bool) or not isinstance(clock_skew, (int, float)) or not 0 <= clock_skew <= 60:
+            raise LumoAuthConfigError("clock_skew must be 0 to 60 seconds")
+        verifier.clock_skew = float(clock_skew)
+    return verifier.verify(token, now=now)
 
 
 # ── JIT tokens ───────────────────────────────────────────────────────

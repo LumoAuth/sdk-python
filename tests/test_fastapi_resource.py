@@ -75,16 +75,17 @@ def test_bearer_token_is_accepted(client):
 def test_missing_and_invalid_tokens_answer_401_with_challenge(client):
     r = client.post("/mcp")
     assert r.status_code == 401
-    assert r.headers["WWW-Authenticate"].startswith("Bearer ")
+    assert r.headers["WWW-Authenticate"] == "Bearer"
 
     r = client.post("/mcp", headers={"Authorization": f"Bearer {make_token(aud='https://other')}"})
     assert r.status_code == 401
-    assert r.json()["detail"]["code"] == "TOKEN_WRONG_AUDIENCE"
-    assert 'error="invalid_token"' in r.headers["WWW-Authenticate"]
+    # The answer names the error code and nothing more.
+    assert r.json()["detail"] == {"error": "invalid_token"}
+    assert r.headers["WWW-Authenticate"] == 'Bearer error="invalid_token"'
 
     r = client.post("/mcp", headers={"Authorization": f"Bearer {make_token(token_use='test')}"})
     assert r.status_code == 401
-    assert r.json()["detail"]["code"] == "TOKEN_TEST_TOKEN"
+    assert r.json()["detail"] == {"error": "invalid_token"}
 
 
 def test_missing_scope_answers_403(client):
@@ -100,8 +101,7 @@ def test_dpop_bound_token_needs_a_matching_proof(client):
     # Presented as Bearer without a proof: refused with a DPoP challenge.
     r = client.post("/mcp", headers={"Authorization": f"Bearer {token}"})
     assert r.status_code == 401
-    assert r.headers["WWW-Authenticate"].startswith("DPoP ")
-    assert r.json()["detail"]["code"] == "DPOP_WRONG_SCHEME"
+    assert r.headers["WWW-Authenticate"] == 'DPoP error="invalid_token"'
 
     # Proper DPoP request.
     headers = signer.headers("POST", RESOURCE, token)
@@ -112,12 +112,12 @@ def test_dpop_bound_token_needs_a_matching_proof(client):
     # Replaying the same proof fails.
     r = client.post("/mcp", headers=headers)
     assert r.status_code == 401
-    assert r.json()["detail"]["code"] == "DPOP_REPLAYED"
+    assert r.json()["detail"] == {"error": "invalid_token"}
 
     # A proof for another URL fails.
     r = client.post("/mcp", headers=signer.headers("POST", "http://testserver/other", token))
     assert r.status_code == 401
-    assert r.json()["detail"]["code"] == "DPOP_INVALID"
+    assert r.json()["detail"] == {"error": "invalid_token"}
 
 
 def test_unreadable_keys_answer_503_without_details(caplog):

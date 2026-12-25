@@ -70,6 +70,11 @@ ROUTES: Dict[str, Tuple[str, str]] = {
     "agents.ask": ("POST", _ORG + "/agents/ask"),
     "agents.me": ("GET", _ORG + "/agents/me"),
     "agents.reportUsage": ("POST", _ORG + "/agents/me/usage"),
+    # Tool-call receipts: what the agent ran, for the audit log.
+    "agents.reportToolCalls": ("POST", _ORG + "/agents/me/tool-calls"),
+    # Enrollment by code. Both calls carry no credential.
+    "agents.startEnrollment": ("POST", _ORG + "/agents/enrollments"),
+    "agents.pollEnrollment": ("POST", _ORG + "/agents/enrollments/token"),
     "agents.register": ("POST", _ORG + "/agents/register"),
     # Workload attestation: no credential, the workload's OIDC token is the proof.
     "agents.attest": ("POST", _ORG + "/agents/{agent_id}/attest"),
@@ -92,6 +97,7 @@ ROUTES: Dict[str, Tuple[str, str]] = {
     # ── Push approvals ────────────────────────────────────────────────
     "approvals.create": ("POST", _ORG + "/agents/me/approvals"),
     "approvals.status": ("GET", _ORG + "/agents/me/approvals/{token}/status"),
+    "approvals.redeem": ("POST", _ORG + "/agents/me/approvals/{token}/redeem"),
     # ── JIT permissions ───────────────────────────────────────────────
     "jit.task.create": ("POST", _ORG + "/jit/task"),
     "jit.task.complete": ("POST", _ORG + "/jit/task/{task_id}/complete"),
@@ -99,6 +105,7 @@ ROUTES: Dict[str, Tuple[str, str]] = {
     "jit.request.create": ("POST", _ORG + "/jit/request"),
     "jit.request.status": ("GET", _ORG + "/jit/request/{request_id}/status"),
     "jit.request.token": ("POST", _ORG + "/jit/request/{request_id}/token"),
+    "jit.redeem": ("POST", _ORG + "/jit/redeem"),
     "jit.pending": ("GET", _ORG + "/jit/pending"),
     # ── AAuth (Agent Auth protocol) ───────────────────────────────────
     "aauth.agent.token": ("POST", _ORG + "/aauth/agent/token"),

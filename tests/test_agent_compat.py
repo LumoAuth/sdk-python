@@ -45,10 +45,16 @@ def test_missing_credentials_raise_value_error_compatible(
 ):
     for var in ("AGENT_CLIENT_ID", "AGENT_CLIENT_SECRET"):
         monkeypatch.delenv(var, raising=False)
+    # No credential and no stored enrollment: the first call that needs a
+    # token raises, and no request is sent.
+    agent = LumoAuthAgent(base_url=BASE, org_id=ORG)
     with pytest.raises(ValueError):  # legacy contract
-        LumoAuthAgent(base_url=BASE, org_id=ORG)
-    with pytest.raises(LumoAuthConfigError):
-        LumoAuthAgent(base_url=BASE, org_id=ORG)
+        agent.authenticate()
+    with pytest.raises(LumoAuthConfigError, match="LumoAuthAgent.enroll"):
+        agent.is_allowed("invoices:read")
+    # A credential without a client ID is still refused at once.
+    with pytest.raises(LumoAuthConfigError, match="LUMOAUTH_AGENT_CLIENT_ID"):
+        LumoAuthAgent(base_url=BASE, org_id=ORG, client_secret="s")
 
 
 def test_env_var_fallbacks(fake_session: FakeSession, monkeypatch: pytest.MonkeyPatch):
@@ -98,9 +104,12 @@ def test_authenticate_posts_client_credentials(agent, fake_session):
     assert agent.token_scopes == ["documents:read", "web:search"]
 
 
-def test_authenticate_returns_false_on_http_error(agent, fake_session):
+def test_authenticate_raises_on_http_error(agent, fake_session):
+    from lumoauth.errors import LumoAuthAuthenticationError
+
     fake_session.queue(FakeResponse(401, {"error": "invalid_client"}))
-    assert agent.authenticate() is False
+    with pytest.raises(LumoAuthAuthenticationError):
+        agent.authenticate()
     assert agent.access_token is None
 
 
@@ -179,11 +188,14 @@ def test_ask_sends_the_traceparent(agent, fake_session):
     assert fake_session.last[2]["headers"]["traceparent"] == TRACEPARENT
 
 
-def test_ask_without_a_traceparent_sends_none(agent, fake_session):
+def test_ask_without_a_traceparent_starts_a_trace(agent, fake_session):
+    import re
+
     authenticated(agent, fake_session)
     fake_session.queue(FakeResponse(200, {"allowed": True}))
     agent.ask("document:read")
-    assert "traceparent" not in fake_session.last[2]["headers"]
+    # Every request carries the header: the SDK starts a trace, flags 00.
+    assert re.fullmatch(r"00-[0-9a-f]{32}-[0-9a-f]{16}-00", fake_session.last[2]["headers"]["traceparent"])
 
 
 def test_get_identity_calls_agents_me(agent, fake_session):
@@ -359,6 +371,7 @@ def test_require_approval_flow(agent, fake_session, monkeypatch):
             "responded_at": "2026-08-14T00:00:00Z",
             "approved_by": {"user_id": 42},
         }),
+        FakeResponse(200, {"redeemed": True, "use": 1, "max_uses": 1, "uses_remaining": 0}),
     )
 
     result = require_approval(

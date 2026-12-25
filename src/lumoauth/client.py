@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import os
 from typing import Any, Callable, Optional
 
+from lumoauth._env import env
 from lumoauth._http import HttpClient
 from lumoauth._routes import normalize_custom_domain, strip_org_segment
 from lumoauth.errors import LumoAuthConfigError
@@ -94,19 +94,22 @@ class LumoAuth:
         client_id: Optional[str] = None,
         client_secret: Optional[str] = None,
         custom_domain: Optional[str] = None,
+        traceparent_provider: Optional[Callable[[], Optional[str]]] = None,
     ) -> None:
         #: The organization's custom domain as ``https://<host>[:port]``, or ``None``.
         self.custom_domain: Optional[str] = normalize_custom_domain(
             custom_domain
-        ) or normalize_custom_domain(os.environ.get("LUMOAUTH_CUSTOM_DOMAIN"))
+        ) or normalize_custom_domain(env("LUMOAUTH_CUSTOM_DOMAIN"))
         # A custom domain that is set wins over the base URL.
         self.base_url: str = self.custom_domain or (
-            base_url or os.environ.get("LUMOAUTH_URL") or _DEFAULT_BASE_URL
+            base_url or env("LUMOAUTH_URL") or _DEFAULT_BASE_URL
         ).rstrip("/")
-        self.org_id: Optional[str] = org_id or os.environ.get("LUMOAUTH_ORG_ID") or None
-        self.api_key: Optional[str] = api_key or os.environ.get("LUMOAUTH_API_KEY") or None
+        self.org_id: Optional[str] = org_id or env("LUMOAUTH_ORG_ID")
+        self.api_key: Optional[str] = api_key or env("LUMOAUTH_API_KEY")
         self.timeout: float = timeout
-        self.client_id: Optional[str] = client_id or os.environ.get("LUMOAUTH_CLIENT_ID") or None
+        self.client_id: Optional[str] = client_id or env("LUMOAUTH_CLIENT_ID")
+        #: Called for each request; gives the W3C ``traceparent`` to send, or ``None``.
+        self.traceparent_provider = traceparent_provider
 
         self._http = HttpClient(
             self.base_url,
@@ -116,9 +119,10 @@ class LumoAuth:
             timeout=timeout,
             verify_tls=not skip_cert_validation,
             custom_domain=self.custom_domain,
+            traceparent_provider=traceparent_provider,
         )
 
-        client_secret = client_secret or os.environ.get("LUMOAUTH_CLIENT_SECRET") or None
+        client_secret = client_secret or env("LUMOAUTH_CLIENT_SECRET")
 
         # Resource namespaces. The client secret is kept by the resources
         # that use it, not on the client.

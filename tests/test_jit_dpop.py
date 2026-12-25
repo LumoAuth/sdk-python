@@ -66,7 +66,9 @@ def test_jit_calls_carry_a_proof(agent, fake_session):
     jit.call_with_escalation("GET", "https://storage.example.com/f")
     assert_presented(fake_session.last, delegated)
     jit.call("jit-token", "GET", "https://storage.example.com/f")
-    assert fake_session.last[2]["headers"] == {"Authorization": "Bearer jit-token"}
+    sent = dict(fake_session.last[2]["headers"])
+    assert sent.pop("traceparent")  # every request carries the trace header
+    assert sent == {"Authorization": "Bearer jit-token"}
 
 
 def test_a_bearer_token_stays_a_bearer_token(agent, fake_session):

@@ -135,7 +135,8 @@ def assert_basic_only(call: Tuple[str, str, Dict[str, Any]], url: str) -> Dict[s
     assert headers["Authorization"] == EXPECTED_BASIC
     assert headers["Content-Type"] == "application/json"
     lowered = {name.lower() for name in headers}
-    assert lowered == {"authorization", "content-type", "accept"}  # no X-API-Key, no DPoP
+    # No X-API-Key and no DPoP. The W3C trace header goes with every request.
+    assert lowered == {"authorization", "content-type", "accept", "traceparent"}
     assert "bearer-must-not-be-sent" not in json.dumps(headers)
     assert "lmk_must_not_be_sent" not in json.dumps(headers)
     assert kw["allow_redirects"] is False
@@ -372,12 +373,18 @@ def test_missing_credentials_raise_before_any_request(fake_session, kwargs):
     assert fake_session.calls == []
 
 
-def test_other_calls_keep_their_credential_and_follow_redirects_as_before(client, fake_session):
-    fake_session.queue(FakeResponse(200, {"allowed": True}))
-    client.permissions.check("document.edit")
-    _, _, kw = fake_session.last
+def test_other_calls_keep_their_credential_and_follow_a_redirect_on_the_same_origin(client, fake_session):
+    fake_session.queue(
+        FakeResponse(307, {}, headers={"Location": "/moved/check"}),
+        FakeResponse(200, {"allowed": True}),
+    )
+    assert client.permissions.check("document.edit") is True
+    assert len(fake_session.calls) == 2
+    _, url, kw = fake_session.last
+    assert url.endswith("/moved/check")
     assert kw["headers"]["Authorization"] == "Bearer bearer-must-not-be-sent"
-    assert "allow_redirects" not in kw
+    # The HTTP library never follows a redirect by itself (tests/test_redirects.py).
+    assert kw["allow_redirects"] is False
 
 
 # ── Fail closed ───────────────────────────────────────────────────────

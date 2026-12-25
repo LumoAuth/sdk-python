@@ -47,12 +47,15 @@ if client.permissions.check("document.edit"):
   - [Client attestation](#client-attestation)
   - [FastAPI integration](#fastapi-integration)
   - [Agents](#agents)
+  - [LumoAuth Guard: check every tool call of your agent](#lumoauth-guard-check-every-tool-call-of-your-agent)
   - [Token vault: tokens for outside APIs](#token-vault-tokens-for-outside-apis)
   - [Human approvals](#human-approvals)
   - [Just-in-Time permissions](#just-in-time-permissions)
   - [Delegation and token exchange](#delegation-and-token-exchange)
   - [MCP tokens](#mcp-tokens)
   - [Workload Authorization Grant: tokens at another authorization server](#workload-authorization-grant-tokens-at-another-authorization-server)
+  - [Transaction tokens: carry the user and the purpose through a call chain](#transaction-tokens-carry-the-user-and-the-purpose-through-a-call-chain)
+  - [Identity assertions: access to another application without a second consent](#identity-assertions-access-to-another-application-without-a-second-consent)
   - [Private key JWT: sign in without a secret](#private-key-jwt-sign-in-without-a-secret)
   - [Workload attestation: sign in with the platform's token](#workload-attestation-sign-in-with-the-platforms-token)
   - [DPoP-bound tokens](#dpop-bound-tokens)
@@ -82,6 +85,7 @@ if client.permissions.check("document.edit"):
 | `verify` | `pip install "lumoauth[verify]"` | Local verification of LumoAuth access tokens in your MCP or API server (`cryptography` 41 or later) |
 | `fastapi` | `pip install "lumoauth[fastapi]"` | Login, callback and logout routes for FastAPI 0.110 or later, and the dependencies for resource servers and for requests from personal agents |
 | `api` | `pip install "lumoauth[api]"` | The generated client for the full REST API, as `client.api` |
+| `guard` | `pip install "lumoauth[guard]"` | LumoAuth Guard: set-up and the check of every tool call (`cryptography` 41 or later). Each framework has its own extra, see [LumoAuth Guard](#lumoauth-guard-check-every-tool-call-of-your-agent) |
 
 ## Install
 
@@ -215,7 +219,7 @@ The verification functions and the FastAPI helpers take the argument only.
 ```python
 from lumoauth import LumoAuthAgent, verify_access_token
 
-agent = LumoAuthAgent(custom_domain="auth.acme.com")   # reads AGENT_CLIENT_ID and AGENT_CLIENT_SECRET
+agent = LumoAuthAgent(custom_domain="auth.acme.com")   # reads LUMOAUTH_AGENT_CLIENT_ID and LUMOAUTH_AGENT_CLIENT_SECRET
 agent.authenticate()                                   # POST https://auth.acme.com/api/v1/oauth/token
 
 
@@ -310,7 +314,7 @@ rejects a user token on some routes when the token lacks the right scope.
 
 - The blanket `admin` scope satisfies all of the scopes in this table.
 - A check about another user or agent (`user_id=…` or `agent_id=…`) needs
-  the `authz:check` scope or the `authz.check` permission. API keys can hold
+  the `authz:check` scope. API keys can hold
   `authz:check`.
 - `agents.me()` returns an empty `capabilities` list to a user token that
   lacks `authz:read`.
@@ -329,7 +333,8 @@ user's permissions requests `openid profile email authz:read`.
 ## Configuration
 
 Every constructor argument falls back to an environment variable. Production
-code can therefore keep credentials out of the source.
+code can therefore keep credentials out of the source. An argument always has
+priority over the environment, and an empty variable counts as unset.
 
 | Variable | Used by | Meaning | Default |
 |---|---|---|---|
@@ -337,8 +342,15 @@ code can therefore keep credentials out of the source.
 | `LUMOAUTH_ORG_ID` | all clients | Organization slug | none; needed by org-scoped calls, unless a custom domain is set |
 | `LUMOAUTH_CUSTOM_DOMAIN` | all clients | The organization's own domain, such as `auth.acme.com`. It wins over `LUMOAUTH_URL`. See [Use a custom domain](#use-a-custom-domain). | none |
 | `LUMOAUTH_API_KEY` | `LumoAuth` | Organization API key, sent as `X-API-Key` | none |
-| `AGENT_CLIENT_ID` | `LumoAuthAgent` | The agent's OAuth client ID | none; required |
-| `AGENT_CLIENT_SECRET` | `LumoAuthAgent` | The agent's OAuth client secret | none; required |
+| `LUMOAUTH_AGENT_CLIENT_ID` | `LumoAuthAgent` | The agent's OAuth client ID | none; not needed by an [enrolled agent](#start-without-a-secret-enroll-by-code) |
+| `LUMOAUTH_AGENT_CLIENT_SECRET` | `LumoAuthAgent` | The agent's OAuth client secret | none |
+| `LUMOAUTH_AGENT_PRIVATE_KEY` | `LumoAuthAgent` | PEM private key of an agent that signs in with [private key JWT](#private-key-jwt-sign-in-without-a-secret) | none |
+| `LUMOAUTH_AGENT_KEY_ID` | `LumoAuthAgent` | The `kid` of that key | none |
+| `LUMOAUTH_AGENT_API_KEY` | `LumoAuthAgent` | The key (`agk_…`) of an agent of the API key identity type | none |
+| `LUMOAUTH_AGENT_PROFILE` | `LumoAuthAgent` | Name of the stored enrollment that the agent loads | `default` |
+| `LUMOAUTH_HOME` | `LumoAuthAgent` | Directory of the stored enrollments | `~/.lumoauth` |
+| `LUMOAUTH_REPORT_USAGE` | `LumoAuthAgent` | `1` or `true` switches [usage tracking](#track-the-usage-of-model-calls) on | off |
+| `LUMOAUTH_AUDIENCE` | `require_access_token` | The resource identifier of your API, which an access token must name as its audience | none; required without `audience=` |
 | `LUMOAUTH_CLIENT_ID` | `LumoAuth` | Client ID of an application, for the `client.poppy` calls and the application calls of `client.auth` | none; needed by `client.poppy` |
 | `LUMOAUTH_CLIENT_SECRET` | `LumoAuth` | The secret of that application | none; needed by `client.poppy` and by a confidential client |
 
@@ -365,8 +377,11 @@ client = LumoAuth()
 | `client_secret` | `str` | `LUMOAUTH_CLIENT_SECRET` | The secret of that application. For `client.poppy` its allowed scopes must include `poppy:verify`. A call that names another `client_id` never uses it. |
 
 `LumoAuthAgent` takes `base_url`, `org_id`, `custom_domain`, `client_id`,
-`client_secret` and `skip_cert_validation`. It raises `LumoAuthConfigError` when it cannot find a
-client ID and secret.
+`client_secret`, `private_key`, `key_id`, `api_key`, `dpop`, `profile`, `home`,
+`traceparent_provider`, `report_usage_automatically` and
+`skip_cert_validation`. Without a credential it loads a stored enrollment.
+When it finds neither, the first call that needs a token raises
+`LumoAuthConfigError`, and the message lists every place that the SDK looked in.
 
 ## Guides
 
@@ -384,13 +399,18 @@ client.permissions.check_all(["document.read", "document.edit"])   # every one
 client.permissions.check_bulk(["document.edit", "document.delete"])
 ```
 
-- `check`, `check_any` and `check_all` return a `bool`.
+- `check`, `check_any` and `check_all` return a `bool`. It is `True` only when
+  the `allowed` member of the answer is the JSON boolean `true`. A failed call
+  raises and never returns `True`.
 - `check_detailed`, `check_any_detailed` and `check_all_detailed` return the
   full response as a `dict`, which includes `allowed`.
 - `check_bulk` returns a `dict` whose `results` key maps each slug to a
   `bool`.
 - Every check method accepts an optional `context` dict, which LumoAuth uses
   for attribute conditions.
+- The SDK keeps no answer. Every check is a request to LumoAuth, so a
+  permission that was revoked stops working at the next check. This holds
+  for the Zanzibar checks, the ABAC checks and `ask()` too.
 
 A check answers for the principal behind the credential. With an API key,
 that principal is the user who created the key. To ask about another user,
@@ -398,8 +418,8 @@ pass `user_id` with the user's LumoAuth ID, which is a UUID (the `sub` claim
 of that user's tokens). To ask about an agent, pass `agent_id` with its
 `agt_…` ID. The SDK sends either one as `subject` in the request body.
 
-Asking about someone else needs the `authz:check` scope or the
-`authz.check` permission. Without it, LumoAuth answers 403 with the code
+Asking about someone else needs the `authz:check` scope. An organization API key (`lmk_…`) that is limited
+to scopes needs `authz:check` among them. Without it, LumoAuth answers 403 with the code
 `INSUFFICIENT_PERMISSIONS`. An ID that is not in your organization gets 404
 with the code `SUBJECT_NOT_FOUND`.
 
@@ -443,8 +463,7 @@ tree = client.zanzibar.expand("document:readme", "viewer")
 # {"type": "union", "object": …, "relation": …, "children": […], "subjects": […]}
 ```
 
-Expansion shows other subjects, so it needs the `authz:check` scope or the
-`authz.check` permission. A caller that may only check itself gets a 403
+Expansion shows other subjects, so it needs the `authz:check` scope. A caller that may only check itself gets a 403
 error.
 
 ### Attribute-based checks (ABAC)
@@ -936,7 +955,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from lumoauth.fastapi import User, get_current_user, lumo_auth_router, require_auth
 
 app = FastAPI()
-app.add_middleware(SessionMiddleware, secret_key=os.environ["SESSION_SECRET"])
+app.add_middleware(SessionMiddleware, secret_key=os.environ["LUMOAUTH_SECRET"])
 app.include_router(
     lumo_auth_router(
         base_url="https://app.lumoauth.dev",
@@ -1033,10 +1052,27 @@ def documents(token: str = Depends(lumo.access_token)):
 expires in less than 60 seconds, the dependency first gets a new one with the
 refresh token and stores it in the session. It answers 401 when nobody is
 signed in, and when the token has expired and cannot be refreshed. The
-LumoAuth data of the session is then deleted, so the user signs in again. It
-answers 503 when LumoAuth cannot be reached, and keeps the session. The
+LumoAuth data of the session is then deleted, so the user signs in again. The
 router never refreshes a token by itself: `get_current_user` and
 `require_auth` read only the session.
+
+**When LumoAuth gives no result.** The routes and the dependency ask LumoAuth
+in four places: the pushed authorization request, the token request and the
+userinfo request of the callback, and the refresh. A failure there is not the
+fault of the person in the browser, so the answer never holds LumoAuth's
+status, error code or message. The reason is in the `lumoauth.fastapi` log at
+level `WARNING`.
+
+| What happened at LumoAuth | The answer to the caller |
+|---|---|
+| No connection, a timeout, a status 5xx or 429 | `503` `temporarily_unavailable`, with LumoAuth's `Retry-After` when it is a whole number of seconds. A session stays. |
+| LumoAuth refused the application's client credential or request (a status 4xx), or its answer could not be read | `502` `server_error`. After a refused refresh the LumoAuth data of the session is deleted. |
+| The code of the callback was refused (`invalid_grant`) | `400` `invalid_grant`: the person starts the sign-in again |
+| The refresh token was refused (`invalid_grant`) | `401` `token_expired`, and the LumoAuth data of the session is deleted |
+
+Each of these answers carries `Cache-Control: no-store`, and no handler of
+yours runs. A `LumoAuthConfigError`, such as a missing package, is raised as
+it is, and FastAPI answers it with `500`.
 
 **What the session holds.** After sign-in the session holds the profile from
 `/userinfo` and these token values: the access token and its expiry time, the
@@ -1113,9 +1149,9 @@ app.include_router(
 )
 ```
 
-When LumoAuth rejects the pushed request, the login route answers `502` with
-LumoAuth's `error` and `error_description`. When LumoAuth cannot be reached,
-it answers `503` `temporarily_unavailable`. A public client (no
+When LumoAuth rejects the pushed request, the login route answers `502`
+`server_error`, and the log names LumoAuth's error. When LumoAuth cannot
+answer, the route answers `503` `temporarily_unavailable`. A public client (no
 `client_secret`) pushes with its `client_id` alone.
 
 **Signed authorization responses.** With `response_mode="query.jwt"` (or
@@ -1201,28 +1237,130 @@ client-credentials grant and refreshes its token before the token expires.
 from lumoauth import LumoAuthAgent
 
 agent = LumoAuthAgent(client_id="agt_…", client_secret="…", org_id="acme-corp")
-if not agent.authenticate():
-    raise SystemExit("Agent sign-in failed")   # the reason is in the log
+agent.authenticate()        # raises when LumoAuth refuses the credentials
 
 print(agent.access_token)   # the current bearer token
 print(agent.token_scopes)   # the scopes that LumoAuth granted
 ```
 
-- `authenticate(scopes=None)` returns `True` on success and `False` on
-  failure. Without `scopes`, LumoAuth grants the agent's registered defaults.
+- `authenticate(scopes=None)` returns `True`, and it raises when the sign-in
+  fails: `LumoAuthAuthenticationError` for wrong credentials, another
+  `LumoAuthApiError` for any other answer, and `LumoAuthNetworkError` when
+  LumoAuth cannot be reached. It never returns `False`. Without `scopes`,
+  LumoAuth grants the agent's registered defaults.
+- You do not have to call `authenticate()`. Every method that needs a token
+  signs the agent in first, and it raises the same errors. No request of the
+  agent goes out without a token.
 - `LumoAuthAgent(dpop=True)`, or `dpop=DpopKey.from_pem(...)`, binds the
   token to a key that the agent holds. See
   [DPoP-bound tokens](#dpop-bound-tokens).
+- An agent of the API key identity type passes its key:
+  `LumoAuthAgent(api_key="agk_…")`, or `LUMOAUTH_AGENT_API_KEY`. The key is
+  the credential of every request to LumoAuth, so the agent makes no token
+  request and uses no DPoP. An agent has one method: a secret, a private key
+  or an API key. `authenticate()` returns `True` without a request. Such an
+  agent has no access token: `agent.access_token` is `None`, and no call of
+  the SDK returns the key. `api_request()` of such an agent raises for a URL outside
+  LumoAuth, because the key does not expire as an access token does. The calls
+  that exchange the agent's access token raise `LumoAuthConfigError` for such
+  an agent: `get_mcp_credential()`, `request_workload_grant()`,
+  `request_transaction_token()` and the delegation calls. They need an agent
+  that signs in with a client secret, a private key or an enrollment. The key
+  is never part of an error, a log line or `repr(agent)`.
 - Every other method calls `ensure_authenticated()` first. That method signs
-  in again when the token is missing or within 60 seconds of expiry.
+  in again when the token is missing or within 60 seconds of expiry. It
+  returns `True` or raises.
+
+#### Start without a secret: enroll by code
+
+An agent can get its identity with no secret in an environment file. The
+machine creates a key pair, a signed-in person approves a code in the portal,
+and the private key never leaves the machine.
+
+```python
+from lumoauth import LumoAuthAgent
+
+agent = LumoAuthAgent.enroll(["invoices:read", "invoices:send"])   # reads LUMOAUTH_URL and LUMOAUTH_ORG_ID
+if agent.is_allowed("invoices:read"):
+    ...
+```
+
+The first run writes three lines to standard error and waits:
+
+```text
+Open this link to approve the agent: https://app.lumoauth.dev/orgs/acme/portal/agents/enroll?code=BCDF-GHJK
+Code: BCDF-GHJK
+Key fingerprint: 0wrS-NmDS-VqtN-9lFD. Approve only when the page shows the same fingerprint.
+```
+
+A person opens the link, compares the fingerprint, reviews the capabilities
+and approves. `enroll()` then stores the enrollment and returns a ready agent.
+Every later run finds the stored enrollment, makes no request for it and
+shows nothing. `LumoAuthAgent()` without a credential loads it too.
+
+- **What is stored.** Two files in
+  `<home>/agents/<deployment>/<organization>/`: `default.key.pem` (the private
+  key) and `default.json` (public values such as the agent ID and the issuer).
+  `<home>` is `LUMOAUTH_HOME`, else `.lumoauth` in your home directory. On
+  Linux and macOS the directories have mode 0700 and the files mode 0600, from
+  the moment they are created. On Windows the files are in your profile
+  directory, and the SDK sets no access list of its own. The SDK uses no
+  key store of the operating system.
+- **How the agent signs in.** With a client assertion that it signs with the
+  stored key, and with a DPoP proof on every request. LumoAuth issues only
+  DPoP-bound tokens to an enrolled agent. Install the key support with
+  `pip install "lumoauth[dpop]"`.
+- **Several agents on one machine.** `profile="billing"`, or
+  `LUMOAUTH_AGENT_PROFILE`, names the enrollment. The default is `default`.
+- **Your own interface.** `on_code=` receives an `EnrollmentCode`
+  (`user_code`, `verification_uri`, `verification_uri_complete`,
+  `key_fingerprint`, `expires_in`) in place of the three lines. Always show
+  the fingerprint.
+- **Capabilities.** An entry is a scope such as `"invoices:read"`, or an
+  object with `scope`, `risk`, `label` and `checked`. The approver sees the
+  list and can change it. `delegation=True` asks that the agent may act on
+  behalf of the approver.
+- **Enroll again.** `enroll()` never overwrites a stored enrollment. Pass
+  `replace=True`, or delete the two files.
+
+`enroll()` raises `LumoAuthApprovalDeniedError` when the person refuses, and
+`LumoAuthApprovalTimeoutError` when the code expires first. It stores nothing
+in both cases. Run the first call in a terminal: it waits for a person. An
+agent that has no credential and no stored enrollment does not start an
+enrollment by itself. Its first call that needs a token raises
+`LumoAuthConfigError`, and the message names the values that were looked for.
+
+`LumoAuthAgent()` refuses a stored enrollment that it cannot trust, with
+`LumoAuthConfigError`: a key file that other users can read (the message says
+`chmod 600`), a key file of another user, a file that it cannot read, or a
+configured client ID that is not the enrolled agent. It never changes to
+another credential silently. A client secret or a private key that you pass,
+or set in the environment, still wins over a stored enrollment in
+`LumoAuthAgent()`. `enroll()` always returns the enrolled agent.
+
+A tool that shows the code in its own interface can make the two requests
+itself:
+
+```python
+from lumoauth import ClientAssertionSigner, EnrollmentPending, LumoAuth
+
+client = LumoAuth(org_id="acme-corp")
+key = ClientAssertionSigner.generate("ES256")
+start = client.agents.start_enrollment(["invoices:read"], key=key)
+show(start.shown)                                           # never show or log start.enrollment_code
+answer = client.agents.poll_enrollment(start.enrollment_code)   # no faster than start.interval seconds
+if not isinstance(answer, EnrollmentPending):
+    ...  # EnrollmentResult: LumoAuth delivers it once, so store it now
+```
 
 #### Capabilities, budget and identity
 
 A **capability** is something that an administrator allowed the agent to do,
 such as `web:search`. A **budget** limits the agent's calls, model tokens
 and cost per hour, day and month. LumoAuth does not see your model calls, so
-token and cost limits count only the usage that you report with
-`report_usage()`.
+token and cost limits count only the usage that you report, with
+`report_usage()` or with
+[usage tracking](#track-the-usage-of-model-calls).
 
 ```python
 info = agent.get_agent_info()      # sub, name, agent_id, capabilities, budget_policy, …
@@ -1234,14 +1372,23 @@ resp = llm.chat(messages)
 agent.report_usage(tokens=resp.usage.total_tokens, cost_usd=0.0042)
 
 if agent.is_budget_exhausted():    # any limit reached: the next Ask, token or JIT request gets 429
-    print("Budget spent")
+    raise SystemExit("Budget spent")
 
 me = agent.get_identity()          # GET /agents/me
 print(me["identity"]["id"], me["capabilities"], me["workspace"])
 ```
 
-`get_agent_info()` reads the userinfo endpoint and caches the result.
-`has_capability()` and `get_budget_status()` use that cache.
+`get_agent_info()` reads the userinfo endpoint and keeps the result in the
+agent object. `has_capability()`, `get_budget_status()` and
+`is_budget_exhausted()` read that copy and make no request, so they do not
+see a capability that was removed after the reading. Call `get_agent_info()`
+for a new reading. They are a check in your own program, not a decision of
+LumoAuth: `ask()` is a new request each time, and LumoAuth decides it with
+the capabilities and the budget that the agent has at that moment.
+`is_budget_exhausted()` returns `False` when the agent has no budget policy
+or when LumoAuth reports that the budget is not spent. It raises when the
+agent info cannot be read, and `LumoAuthValidationError` when the budget has a
+shape that the SDK cannot read. Neither case is read as "not spent".
 
 `has_capability()` matches names the way the server does. Write a capability
 as `<resource>:<action>`, such as `invoices:read`. LumoAuth refuses the dot
@@ -1272,20 +1419,184 @@ def dispatch_tool(tool_name: str, args: dict):
     ...  # run the tool
 ```
 
+`is_allowed()` returns `True` only when the `allowed` member of the answer is
+the JSON boolean `true`. A missing member, or a value of another type such as
+`"true"` or `1`, gives `False`. A failed call raises (`LumoAuthApiError`,
+`LumoAuthNetworkError`), so an error is never read as permission. The same
+rule holds for `client.agents.is_allowed()`, `client.permissions.check()`,
+`check_any()`, `check_all()`, `client.zanzibar.check()` and
+`client.abac.is_allowed()`.
+
 As with ABAC, the keys `ip`, `userAgent`, `requestMethod` and `requestPath`
 in the context describe the real request. Values that you send under those
 names are moved under `pep`.
 
-To find the decision in your distributed trace, pass the W3C `traceparent` of
-the current span. The audit entries of the decision then carry its trace ID:
+#### Trace context
+
+Every request that the SDK sends to LumoAuth carries a W3C `traceparent`
+header. LumoAuth's audit entries for the request then carry the trace ID of
+the work that caused it. You write no code for this. The value comes from the
+first of these sources that gives a valid value:
+
+1. The `traceparent` argument of the call. `ask()`, `is_allowed()`,
+   `client.agents.ask()` and `client.mcp.authorize_tool()` have one.
+2. The function that you set on the client: `traceparent_provider=`. The SDK
+   calls it for each request.
+3. The current span of the OpenTelemetry API, when your application has
+   `opentelemetry-api` installed and a span is active. The SDK reads the API
+   only and does not depend on an OpenTelemetry package.
+4. A new trace that the SDK starts, with the flags `00`.
+
+All requests of one call carry one trace ID: the create call and the status
+calls of `require_approval()`, the requests of `LumoAuthAgent.enroll()`, and
+every request of one `JITContext`. An invalid value is never sent. A
+`traceparent` header that you set on a request yourself is kept.
 
 ```python
-result = agent.ask("document:read", traceparent="00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+from lumoauth import LumoAuthAgent, new_traceparent, trace_id_of
+
+traceparent = new_traceparent()                  # one trace for several SDK calls
+agent = LumoAuthAgent(traceparent_provider=lambda: traceparent)
+print("trace id:", trace_id_of(traceparent))
+
+agent.ask("document:read", traceparent="00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")   # for one call
 ```
 
-`is_allowed()` and `client.agents.ask()` take the same argument. An
-OpenTelemetry instrumentation of `requests` adds the header to every call
-instead.
+`LumoAuth`, `LumoAuthAgent` and `AAuthClient` take `traceparent_provider=`.
+`JITContext`, `DelegationChain` and `require_approval()` follow their agent.
+`is_valid_traceparent(value)` tells whether the SDK would send a value.
+
+#### Track the usage of model calls
+
+`track_usage()` adds up the token counts of your model calls and reports the
+total to LumoAuth with later calls. Usage tracking is off by default: until
+you switch it on, `track_usage()` keeps no total and makes no request.
+
+```python
+agent = LumoAuthAgent(report_usage_automatically=True)   # or LUMOAUTH_REPORT_USAGE=1
+
+answer = llm.chat(messages)
+agent.track_usage(answer, cost_usd=0.0042)   # or a token count: agent.track_usage(1234)
+
+agent.flush_usage()                          # before the process ends
+```
+
+- `track_usage(usage, cost_usd=0.0)` takes a token count, or the answer of a
+  model call. `tokens_from_usage(answer)` reads the count from the usage
+  members of the common answer shapes (`usage.total_tokens`,
+  `usage.input_tokens` + `usage.output_tokens`, `usage.prompt_tokens` +
+  `usage.completion_tokens`, `usageMetadata.totalTokenCount`,
+  `usage_metadata`). An answer of another shape counts as 0 tokens.
+- The SDK reports only whole numbers of tokens and the cost. It never reads or
+  sends the text of a prompt or of an answer.
+- The total is reported when 60 seconds have passed since the first usage that
+  is still pending, when the pending tokens reach 100000, and when you call
+  `flush_usage()`. The 60 seconds are checked on a `track_usage()` call. The
+  SDK starts no timer and no thread.
+- A failed report never raises from `track_usage()`. The total is kept and
+  sent with the next report, and the SDK waits 60 seconds before the next
+  automatic attempt. `flush_usage()` always makes the request and raises when
+  it fails.
+- A negative count or cost raises `LumoAuthValidationError`, also with usage
+  tracking off.
+- `LUMOAUTH_REPORT_USAGE` switches tracking on only with the value `1` or
+  `true`. The constructor option has priority over the environment.
+
+The explicit `report_usage()` call works with or without usage tracking.
+
+#### Report tool calls
+
+A **receipt** tells LumoAuth which tool an agent called, how the call was
+decided and how it ended. LumoAuth writes one audit entry for each receipt and
+marks the entry as reported by the agent. The SDK sends receipts only when you
+call `report_tool_calls()`.
+
+```python
+from lumoauth import ToolCallReceipt
+
+recorded = agent.report_tool_calls([
+    ToolCallReceipt.for_call("github__create_issue", "approved", arguments=args,
+                             server_id="github", outcome="succeeded", duration_ms=840),
+    ToolCallReceipt(tool="shell__exec", decision="blocked"),
+])
+```
+
+- A receipt never holds the arguments or the result of a call. `for_call()`
+  stores only the SHA-256 digest of the arguments, and `ToolCallReceipt` has no
+  member for a result or an error message.
+- `arguments_sha256(arguments)` computes that digest on your machine. Every
+  LumoAuth SDK gives the same digest for the same arguments, so you can match
+  two calls in the audit log without storing what they carried.
+- The fields are `tool`, `decision`, `server_id`, `outcome`, `duration_ms`,
+  `arguments_sha256`, `audit_id`, `occurred_at`, `error_code`, `action_id`,
+  `task_id` and `traceparent`. A decision is
+  `allowed`, `approved`, `denied`, `refused`, `expired` or `blocked`. An outcome
+  is `succeeded`, `failed` or `not_run`.
+- After a decision of `denied`, `refused`, `expired` or `blocked` the call did
+  not run, so the SDK sends the outcome `not_run`. The outcome `succeeded` or
+  `failed` with such a decision raises `LumoAuthValidationError`.
+- `audit_id` is the `audit_id` of the `ask()` answer for the call: 16
+  lower-case hex characters. `occurred_at` defaults to the time at which you
+  created the receipt.
+- `action_id` is the `action_id` of the LumoAuth decision that the call ran
+  under (`act_` and 24 lower-case hex characters). `task_id` is the task that
+  the call belongs to. `traceparent` is the W3C `traceparent` of this one
+  call, for a report that you send later or in a batch.
+- `error_code` is a short code of letters, digits, `_`, `.`, `:` and `-`, such
+  as `E_TIMEOUT`. Never put an error message in it. The SDK checks these
+  formats before any request, and its error does not repeat the value.
+- A receipt can also be a mapping with the same members. A mapping may hold
+  `arguments`: the SDK then sends their digest and not the arguments. A member
+  with another name raises `LumoAuthValidationError`.
+- The SDK checks every receipt before the first request. It sends a list of
+  more than 50 receipts in requests of 50, in order, and returns the number
+  that LumoAuth recorded. It does not repeat a failed request and keeps no
+  queue.
+
+#### Ask a user for authorization
+
+An agent can ask a named user for authorization while the user is somewhere
+else. The user approves on another device, and for some requests a reviewer
+approves too. The agent then gets a short-lived JIT token for exactly what was
+approved.
+
+```python
+grant = agent.require_user_authorization(
+    {"type": "email_access", "actions": ["send"], "identifier": "board@acme.com"},
+    login_hint="ada@acme.com",
+    binding_message="Send Q3 report to board list",
+)
+send_report(token=grant.access_token)   # runs only after the approval
+```
+
+`require_user_authorization()` returns only after an approval, with a
+`UserAuthorization`: `access_token`, `token_type`, `expires_in`,
+`authorization_details` (the approved list), `jit_request_id` and `task_id`.
+Every other outcome raises: `LumoAuthApprovalDeniedError` for a denial,
+`LumoAuthApprovalTimeoutError` when the request expired, and the usual error
+classes for a failed call. There is no refresh token.
+
+- `authorization_details` is one object with a `type`
+  ([RFC 9396](https://www.rfc-editor.org/rfc/rfc9396)). Name the user with
+  exactly one of `login_hint` and `id_token_hint`.
+- `binding_message` is a short text that the user sees with the request, at
+  most 255 characters. `requested_expiry` is the number of seconds that the
+  request stays open, and `requested_ttl` the number of seconds that the token
+  lasts.
+- `on_pending=` takes a function that the SDK calls after each pending answer
+  with LumoAuth's text. The text says whether the user or a reviewer still has
+  to answer, and it can be `None`.
+- The two steps are also available on their own.
+  `start_user_authorization(...)` returns a `BackchannelAuthorization` with
+  `auth_req_id`, `interval` and `expires_in`. `poll_user_authorization(started)`
+  asks once and returns the `UserAuthorization` or a `UserAuthorizationPending`.
+  Wait `interval` seconds between polls, and 5 seconds more after a pending
+  answer with `slow_down`. A request ID works once: do not poll again after a
+  token answer.
+
+This is a different call from the
+[application CIBA](#sign-in-approved-on-the-users-phone-ciba): the agent
+authenticates as itself, and `authorization_details` is required.
 
 #### Authenticated HTTP requests
 
@@ -1301,7 +1612,8 @@ resp = agent.api_request("POST", "https://api.acme.com/search", data={"query": "
 #### Require a capability with a decorator
 
 `@require_capability` raises `PermissionError` when the agent lacks the named
-capability.
+capability. The method runs only after `has_capability()` answered `True`.
+When the check itself fails, its error is raised and the method does not run.
 
 ```python
 from lumoauth import LumoAuthAgent, require_capability
@@ -1329,6 +1641,79 @@ agent.register(
 The lower-level `client.agents.register(name, client_id=…, …)` does the same
 with any credential. A user access token needs the `admin:agents:write` scope
 for it.
+
+### LumoAuth Guard: check every tool call of your agent
+
+The Guard is a check outside the model on every tool call that goes through
+your wrapped tools. It allows the call, asks a person, or blocks it. It reads
+the tool's name, its description, your label and the arguments, and what
+LumoAuth grants the agent. It never reads what the model says about the call.
+
+The Guard is not a sandbox, and it does not detect injected text. A tool that
+you did not wrap, and code that calls a tool's function directly, are not
+checked.
+
+Set it up once. The command enrolls the agent by code, so no secret goes into
+an environment file, and it ends with three results: a read that ran, a write
+that waits for a person, and a destructive call that was blocked.
+
+```bash
+pip install "lumoauth[guard]"
+python -m lumoauth.guard setup --url https://app.lumoauth.dev/orgs/acme/portal
+```
+
+Then wrap the tool list:
+
+```python
+from lumoauth.guard import guard_tools
+
+tools = guard_tools([get_weather, send_email, delete_customer])
+```
+
+`guard_tools` takes plain functions and the tools of a supported framework.
+The framework is imported only when one of its tools is in the list.
+
+| Framework | Install | Tested from |
+|---|---|---|
+| LangGraph and LangChain | `pip install "lumoauth[langgraph]"` | `langchain-core` 1.0, `langgraph` 1.0 |
+| OpenAI Agents SDK | `pip install "lumoauth[openai-agents]"` | `openai-agents` 0.25.0 |
+| Pydantic AI | `pip install "lumoauth[pydantic-ai]"` | `pydantic-ai-slim` 2.16 |
+| CrewAI | `pip install "lumoauth[crewai]"` | `crewai` 1.15.16 |
+| Claude Agent SDK | `pip install "lumoauth[claude-agent-sdk]"` | `claude-agent-sdk` 0.2.177 |
+| Google ADK | `pip install "lumoauth[google-adk]"` | `google-adk` 1.16.0 |
+| LlamaIndex | `pip install "lumoauth[llamaindex]"` | `llama-index-core` 0.14.7, `llama-index-workflows` 2.22.2 |
+| Plain functions | `pip install "lumoauth[guard]"` | |
+
+What you get:
+
+- **Six tiers.** Every tool is `read`, `write`, `execute`, `external`,
+  `destructive` or `admin`, from your label, else from its name, else from its
+  description. A tool that the Guard does not recognise is `execute`.
+- **Rules in LumoAuth.** The agent's capabilities decide: `tier:read` allows
+  every reading tool of yours, `tool:send_email` allows one tool. Change them
+  on the agent's page; the running agent follows at its next refresh.
+- **Approvals for one exact call.** The Guard writes the approval text from
+  the tool name and the arguments. It binds the approval to a SHA-256 digest
+  of the call and runs only that call. Changed arguments at resume are
+  refused. A LumoAuth approval is redeemed for that digest before the tool
+  runs.
+- **A kill switch.** Suspend the agent in LumoAuth: its next tool call is
+  blocked at most `refresh_seconds` later (60 by default, 30 at least). An
+  agent that cannot reach LumoAuth runs for at most 360 seconds on its last
+  answer, and then every call is blocked.
+- **Budgets.** `max_steps` and `timeout_seconds` of the agent's budget apply to
+  one run (`with guard.run():`, or the framework's own run).
+- **Reporting is off by default.** Receipts and token counts are sent only
+  when you say yes in set-up or in the settings.
+
+A call that does not run raises a `GuardError` (`ToolBlocked`,
+`ApprovalDenied`, `ApprovalTimeout`, `ApprovedCallChanged`, `BudgetExceeded`
+and others). Each adapter gives `error.for_model()` to the model as the
+result of the tool call, so the run goes on.
+
+Commands: `python -m lumoauth.guard setup | status | selftest | lock | unlock`.
+The documentation has one page for each framework:
+https://docs.lumoauth.dev/agents/guard
 
 ### Token vault: tokens for outside APIs
 
@@ -1369,37 +1754,218 @@ make the same calls with any agent credential of a `LumoAuth` client.
 ### Human approvals
 
 Before an action that cannot be undone, ask a person. `require_approval()`
-sends a push notification to the user's phone and waits. It returns when the
-user approves or denies, or when the time limit passes.
+sends a push notification to the person's phone and waits. It returns only
+when the person approved. Every other outcome raises, so the line after the
+call runs only after an approval.
+
+Pass the call that is about to run as `call`. The approval is then valid for
+that one call, with those arguments, and for one run.
 
 ```python
 from lumoauth import LumoAuthAgent, require_approval
 
 agent = LumoAuthAgent()
-agent.authenticate()
 
-result = require_approval(
+arguments = {"vendor": "INV-7741", "amount": "4500.00", "currency": "USD"}
+require_approval(
     agent,
     task_id="wire-2026-05-07-001",
     reason="Wire $4,500 to vendor INV-7741",
+    call={"name": "send_wire", "arguments": arguments},
     on_behalf_of="ada@acme.com",
     impact="high",                       # "low", "medium" (default), "high" or "critical"
-    meta={"action": "wire-transfer", "amount": 4500},
     timeout_s=90,
 )
-
-if result.status != "approved":
-    raise RuntimeError(f"Not approved: {result.status} ({result.reason})")
-
-# result.token authorizes the action that needed approval
+send_wire(**arguments)                   # runs only after an approval
 ```
 
+`require_approval()` does three things in this one call:
+
+1. It calculates the digest of the name and the arguments on this machine, and
+   sends only the digest. LumoAuth never receives the arguments.
+2. It waits for the person's answer.
+3. After an approval it redeems one use at LumoAuth, and returns only then.
+   LumoAuth counts the use, so a second redemption of this approval is refused.
+
+`agent.approvals.require(...)` and `client.approvals.require(...)` are the
+same call with the same arguments.
+
+| Outcome | What `require_approval()` does |
+|---|---|
+| The person approved, and LumoAuth counted the use | Returns an `ApprovalResult` whose `status` is `"approved"` |
+| The person approved, and LumoAuth refused the redemption | Raises `LumoAuthApiError`; `err.code` is `grant_used`, `call_mismatch`, `amount_mismatch` or `grant_not_active` |
+| The request or the use would pass a limit that the organization set | Raises `LumoAuthLimitExceededError` (`err.limit`, `err.retry_after`) |
+| Too many requests of the agent are pending already | Raises `LumoAuthTooManyPendingApprovalsError` (`err.pending`, `err.max_pending`) |
+| The person denied | Raises `LumoAuthApprovalDeniedError` |
+| The request expired | Raises `LumoAuthApprovalTimeoutError` (`err.result.status` is `"expired"`) |
+| `timeout_s` passed while the request was pending | Raises `LumoAuthApprovalTimeoutError` (`err.result.status` is `"pending"`) |
+| The status is `cancelled`, missing or unknown to this SDK version | Raises `LumoAuthApprovalDeniedError`; the message names the status |
+| No push prompt reached the person | Raises `LumoAuthApprovalNotDeliveredError` and does not poll |
+| The answer has no approval token | Raises `LumoAuthValidationError` and does not poll |
+| LumoAuth answered with an error, or could not be reached | Raises the usual error (`LumoAuthPermissionDeniedError`, `LumoAuthApiError`, `LumoAuthNetworkError`, …) |
+
 The result is an `ApprovalResult` with these fields: `status`, `token`,
-`task_id`, `impact`, `reason`, `responded_at` and `approved_by`. `status` is
-`approved`, `denied` or `expired`. It stays `pending` when your `timeout_s`
-passes before anybody answers. After an approval, `approved_by` is
-`{"user_id": 42}`, with the user's numeric ID. Otherwise it is `None`.
-LumoAuth does not return the user's email.
+`task_id`, `impact`, `reason`, `responded_at` and `approved_by`, and the
+property `approved`. After an approval, `approved_by` is
+`{"user_id": "<the user's UUID>"}`: the ID is a string. LumoAuth does not
+return the user's email. The result also has `delivery`, `approval_url`,
+`max_uses`, `uses_remaining`, `redeemable_until` and `authorization_details`
+when LumoAuth answered them. `redemption` is the use that the call redeemed:
+an `ApprovalRedemption` with `use`, `max_uses`, `uses_remaining` and
+`expires_at`.
+`LumoAuthApprovalDeniedError` and `LumoAuthApprovalTimeoutError` carry the last
+answer as `err.result`.
+
+```python
+from lumoauth import LumoAuthApprovalDeniedError, LumoAuthApprovalTimeoutError
+
+try:
+    approval = require_approval(agent, task_id="t-1", reason="Delete project X",
+                                on_behalf_of="ada@acme.com")
+except LumoAuthApprovalDeniedError:
+    print("Not approved. Nothing was deleted.")
+except LumoAuthApprovalTimeoutError as err:
+    print("Nobody answered in time:", err.result.status)   # "expired" or "pending"
+else:
+    delete_project("X")
+```
+
+**Ask the owner of the agent.** Leave `on_behalf_of` out, and LumoAuth asks
+the user who is set as the agent's owner. The agent then names nobody, and
+the SDK sends no `on_behalf_of` member. `approval.approval_url` is the page
+where the owner answers, and `approval.delivery` says how the owner was reached.
+
+```python
+def show_link(created):
+    print("Waiting for the owner:", created["approval_url"])
+
+require_approval(agent, task_id="email-summary-doc-001",
+                 reason="Email the summary of doc-001 to the finance team",
+                 call={"name": "send_email", "arguments": {"to": "finance@acme.com", "doc": "doc-001"}},
+                 on_created=show_link)
+```
+
+`on_created` is called once with the answer of the create call, before the
+wait starts.
+
+**The call.** `call` is a dict with `name` and `arguments`. The name is the
+name of the tool or action, with 1 to 128 characters. The arguments are a
+dict; leave them out for a call without arguments. A JSON string, a number
+that is not finite and an object of another type raise
+`LumoAuthValidationError` before any request. Write an amount of money as a
+string, because the digest treats every number as a floating-point number.
+
+`call_digest(name, arguments)` gives the same digest when you need it
+yourself, for example in the code that runs the call:
+
+```python
+from lumoauth import call_digest
+
+call_digest("create_refund", {"order_id": "order_8841", "amount": "50.00", "currency": "USD"})
+# "cdb69efee075576200f287e74c491964f528c8adb20ba9aaaad28df9db5d4652"
+```
+
+The order of the keys does not change the digest. A changed name or a
+changed argument gives another digest, and LumoAuth then refuses the
+redemption with `call_mismatch`.
+
+**State the action as facts.** `authorization_details` carries the action as
+one object: `type`, `actions`, `identifier`, `amount`, `currency` and
+`max_uses`. LumoAuth builds the approval card from it and checks limit rules
+with it. Write an amount as a string, such as `"50.00"`: the SDK sends the
+object unchanged. `expires_in` is the number of seconds that the request
+stays open.
+
+```python
+arguments = {"order_id": "order_8841", "amount": "50.00", "currency": "USD"}
+require_approval(
+    agent, task_id="refund-order-8841", reason="The customer reported a damaged item",
+    on_behalf_of="ada@acme.com", impact="high", expires_in=300,
+    authorization_details={"type": "refunds", "actions": ["create"], "identifier": "order_8841",
+                           "amount": "50.00", "currency": "USD"},
+    call={"name": "create_refund", "arguments": arguments},
+)
+create_refund(**arguments)
+```
+
+With `call`, the SDK sends a copy of your object that also holds the digest.
+Without `call`, the redemption states the `amount` and the `currency` of your
+object, and LumoAuth refuses an amount above the approved one.
+
+**More than one use, or an action in another process.** Pass `redeem=False`,
+and `require_approval()` returns after the approval without a redemption.
+Call `approvals.redeem()` yourself right before each run. It returns only
+after LumoAuth answered `redeemed: true`, and it raises in every other case.
+
+```python
+approval = require_approval(
+    agent, task_id="refunds-batch-7", reason="Three refunds of 20.00 USD each",
+    authorization_details={"type": "refunds", "actions": ["create"],
+                           "amount": "20.00", "currency": "USD", "max_uses": 3},
+    redeem=False,
+)
+for order in orders:
+    agent.approvals.redeem(approval.token, amount="20.00", currency="USD")   # raises unless redeemed
+    create_refund(order, "20.00")
+```
+
+- `redeem(token, *, call=None, call_sha256=None, amount=None, currency=None)`
+  returns an `ApprovalRedemption`: `use`, `max_uses`, `uses_remaining`,
+  `expires_at`, `authorization_details`, `call_sha256`, `amount` and `currency`.
+- An error answer raises `LumoAuthApiError` with the code `not_approved`,
+  `call_mismatch`, `amount_mismatch`, `grant_used`, `grant_not_active`,
+  `call_required` or `amount_required`. `limit_exceeded` raises
+  `LumoAuthLimitExceededError`. An answer without `redeemed: true` raises
+  `LumoAuthApprovalDeniedError`.
+- The SDK never repeats a redeem call, because a second call spends a second
+  use. Do not run the action after any error of this call, also after a timeout.
+- Redeem within the time that `redeemable_until` of the status names. After
+  it, ask again.
+- An amount as a number raises `LumoAuthValidationError` before any request.
+
+**Limits.** An organization can set limit rules for an agent, such as an
+amount per day. A request or a redemption that would pass a limit raises
+`LumoAuthLimitExceededError`. LumoAuth also refuses a new request while too
+many requests of the agent are pending, and the SDK raises
+`LumoAuthTooManyPendingApprovalsError`. Both are a `LumoAuthRateLimitError`,
+and the SDK repeats neither request.
+
+```python
+from lumoauth import LumoAuthLimitExceededError, LumoAuthTooManyPendingApprovalsError
+
+try:
+    require_approval(agent, task_id="refund-order-8842", reason="Refund order 8842",
+                     call={"name": "create_refund", "arguments": arguments})
+except LumoAuthLimitExceededError as err:
+    print(err, err.limit, err.retry_after)        # the server's text, the limit, seconds or None
+except LumoAuthTooManyPendingApprovalsError as err:
+    print(err, err.pending, err.max_pending, err.retry_after)
+```
+
+**The outcome as a value.** `request_approval_and_wait()` creates the request,
+waits and returns the outcome. It takes `call` too, and it never redeems. Its
+result has the status `approved`, `denied`, `expired`, or `pending` when your
+`timeout_s` passed first. It does not raise for a denial, so check `approved`
+before you act, and call `approvals.redeem()` right before the action:
+
+```python
+from lumoauth import request_approval_and_wait
+
+call = {"name": "delete_project", "arguments": {"project": "X"}}
+outcome = request_approval_and_wait(agent, task_id="t-1", reason="Delete project X",
+                                    on_behalf_of="ada@acme.com", call=call)
+if outcome.approved:
+    agent.approvals.redeem(outcome.token, call=call)   # raises unless redeemed
+    delete_project("X")
+else:
+    print("Not approved:", outcome.status)
+```
+
+`approved` is `True` only for the exact status `approved`. For a status that
+is not one of the four, the call raises `LumoAuthValidationError`. For a
+request that was not delivered and for a failed call, it raises as
+`require_approval()` does. `agent.approvals.request_and_wait(...)` is the same
+call.
 
 **When no push prompt is sent.** Some users have no enrolled push device.
 LumoAuth then cannot ask them on their phone, so the approval cannot happen
@@ -1412,9 +1978,8 @@ in this call:
 - When the email fails too, LumoAuth answers HTTP 428 with the error
   `no_enrolled_device`.
 
-`require_approval()` and `approvals.require()` raise
-`LumoAuthApprovalNotDeliveredError` in both cases. They never poll, and they
-never treat the request as approved. Its `reason` field is
+Both calls raise `LumoAuthApprovalNotDeliveredError` in both cases. They never
+poll, and they never treat the request as approved. Its `reason` field is
 `"email_fallback_sent"` or `"no_enrolled_device"`. Its `task_id` field holds
 the task ID when the response has one. Tell the user to check their email or
 to enroll the LumoAuth app, and try again later:
@@ -1423,8 +1988,8 @@ to enroll the LumoAuth app, and try again later:
 from lumoauth import LumoAuthApprovalNotDeliveredError
 
 try:
-    result = require_approval(agent, task_id="t-1", reason="Delete project X",
-                              on_behalf_of="ada@acme.com")
+    approval = require_approval(agent, task_id="t-1", reason="Delete project X",
+                                on_behalf_of="ada@acme.com")
 except LumoAuthApprovalNotDeliveredError as err:
     if err.reason == "email_fallback_sent":
         print("No push device. We emailed the user; ask them to enroll the app.")
@@ -1432,19 +1997,15 @@ except LumoAuthApprovalNotDeliveredError as err:
         print("No push device, and the email failed.")
 ```
 
-Other things to know:
+LumoAuth refuses a test token from the portal with a 403 error and the code
+`test_token_not_accepted`. Use the agent's real credentials.
 
-- LumoAuth refuses a test token from the portal with a 403 error and the code
-  `test_token_not_accepted`. Use the agent's real credentials.
-- `require_approval()` makes its HTTP calls through `agent.api_request()`.
-  Apart from the two cases above, an HTTP failure there raises
-  `requests.HTTPError`, not an SDK error.
-
-For finer control, use the steps one at a time. These methods raise SDK
-errors. On a 202 answer, `create()` does not raise. It returns the status
-`email_fallback_sent` with `approval_token` set to `None`, so check the
-status before you poll. On a 428 answer, `create()` raises
-`LumoAuthApprovalNotDeliveredError`.
+For finer control, use the steps one at a time. On a 202 answer, `create()`
+does not raise. It returns the status `email_fallback_sent` with
+`approval_token` set to `None`, so check the status before you poll. On a 428
+answer, `create()` raises `LumoAuthApprovalNotDeliveredError`. `wait()`
+returns the last status as a value for every status, so check that it is
+`"approved"` before you act.
 
 ```python
 created = agent.approvals.create(task_id="t-1", reason="Delete project X", on_behalf_of="ada@acme.com")
@@ -1452,7 +2013,9 @@ if created["status"] == "email_fallback_sent":
     ...  # no token: tell the user to check their email
 status = agent.approvals.get_status(created["approval_token"])
 final = agent.approvals.wait(created["approval_token"], timeout_s=120)
-result = agent.approvals.require(task_id="t-2", reason="…", on_behalf_of="ada@acme.com")  # ApprovalResult
+if final["status"] == "approved":
+    agent.approvals.redeem(created["approval_token"])   # raises unless LumoAuth counted the use
+    ...
 ```
 
 ### Just-in-Time permissions
@@ -1499,7 +2062,11 @@ with JITContext(agent) as jit:
 **Request results.** `request_permission()` returns a `dict` with
 `request_id`, `status` and `risk_level`. `status` is `approved`, `pending` or
 `denied`. LumoAuth approves low-risk requests at once. A high-risk request
-stays pending until a person approves or denies it.
+stays pending until a person approves or denies it. The status is a value:
+check that it is `approved` before you call `get_token()`. LumoAuth issues a
+token only for an approved request, and `get_token()` raises
+`LumoAuthApprovalDeniedError`, without a request, for a request that this
+context saw end with another status.
 
 **Waiting for a person.** By default `request_permission()` polls until a
 person decides, or until `poll_timeout` seconds pass. On timeout it returns
@@ -1531,11 +2098,21 @@ with JITContext(agent) as jit:
     )
 ```
 
-When the request is not approved, `call_with_escalation()` returns the
-original 403 response.
+`call_with_escalation()` repeats the call only when the request has the
+exact status `approved`. In every other case it returns the original 403
+response, so check `status_code` of the result.
 
 **On behalf of a user.** Call `jit.delegate_on_behalf_of(user_token)` before
 `create_task()`. The later requests then act as the user, through the agent.
+The call raises when LumoAuth refuses the exchange, so the context never goes
+on with the agent's own token in place of the delegated one.
+
+**A task inside another task.** When one agent hands a part of its work to
+another agent, pass the first task's ID to the second:
+`jit.create_task(name="summarize", task_type="analysis", parent_task_id=parent_id)`.
+LumoAuth records the new task below the parent, so the audit log shows both
+tasks as one chain. `jit.parent_task_id` holds the parent that LumoAuth
+recorded. `client.jit.create_task(parent_task_id=...)` takes the same argument.
 
 **Without the context manager.** Call `jit.create_task(...)`, and call
 `jit.complete_task()` in a `finally` block. To close a task with a specific
@@ -1547,6 +2124,42 @@ outcome, call `jit.evaluate_task(result="failed", notes="…")`. The outcome is
 reviewer calls. They need a browser session or a user access token with the
 `jit:approve` scope. An agent's own token cannot call them. Each item in the
 list is one request, read from the `data` field of the response.
+
+**Redeem a grant before the action.** A valid JIT token shows that the action
+was approved. It does not show whether the action was done already.
+`jit.redeem()` asks LumoAuth to count one use, and it returns only after
+LumoAuth counted it. Call it in the code that runs the action, right before
+the action. That code is your API or your MCP server.
+
+```python
+from lumoauth import LumoAuth
+
+lumo = LumoAuth(org_id="acme-corp")          # no credential: the JIT token is the credential
+
+def create_refund_tool(jit_token: str, arguments: dict):
+    lumo.jit.redeem(token=jit_token, call={"name": "create_refund", "arguments": arguments})
+    return create_refund(**arguments)        # runs only after LumoAuth counted the use
+```
+
+- With `token`, the SDK sends the JIT token as `Authorization: Bearer` to
+  LumoAuth only. It sends no credential of the client and no DPoP proof.
+- Code that runs beside the agent uses the agent's own credential and the
+  `grant_id` of the token answer: `agent.jit.redeem(grant_id=..., call=...)`.
+  An agent with an API key can make this call.
+- `call` is the call that is about to run. The SDK sends its digest
+  (`call_digest()`), never the arguments. Pass `call_sha256=` when you hold
+  the digest. A grant that carries an amount and no call takes `amount=` (a
+  string such as `"50.00"`) and `currency=` (such as `"USD"`).
+- The result is a `JitRedemption`: `grant_id`, `agent_id`, `task_id`,
+  `authorization_details`, `call_sha256`, `amount`, `currency`, `use`,
+  `max_uses`, `uses_remaining` and `expires_at`.
+- Every other answer raises, and the action must not run. `err.code` is
+  `call_required`, `amount_required`, `call_mismatch`, `amount_mismatch`,
+  `grant_used` or `grant_not_active`. A limit rule raises
+  `LumoAuthLimitExceededError`. An answer without `redeemed: true` raises
+  `LumoAuthApprovalDeniedError`.
+- The SDK sends one request and never repeats it, because a second request
+  could spend a second use.
 
 ### Delegation and token exchange
 
@@ -1769,8 +2382,9 @@ if not decision.allowed:
   `LumoAuthPermissionDeniedError`. An unknown server raises
   `LumoAuthNotFoundError`.
 - A tool name or server id that is empty, or that contains `/`, `:`, `#`
-  or `*`, raises `LumoAuthValidationError`. So does a tool name longer
-  than 80 characters. The SDK sends no request in that case.
+  or `*`, raises `LumoAuthValidationError`. So does one with a control
+  character, such as a line feed or a tab, and one of more than 80 bytes in
+  UTF-8. The SDK sends no request in that case, and it never shortens a name.
 
 The token from `client_credentials()` expires. Request a new one before
 it does, or wrap the call in your own token cache.
@@ -1858,6 +2472,94 @@ an agent of that platform redeems its grant at your token endpoint. With this SD
 `client.auth.redeem_workload_grant(grant, resource)` on a client that is configured for
 your organization, without `token_endpoint`.
 
+### Transaction tokens: carry the user and the purpose through a call chain
+
+The entry service of a call chain exchanges the token of an incoming request
+for a **transaction token**. The transaction token is a signed JWT that lasts
+300 seconds. It carries the user, the scope, the purpose and the requesting
+workload to the services behind the entry service. An administrator switches
+transaction tokens on for the organization.
+
+```python
+from lumoauth import LumoAuth, verify_transaction_token
+
+# In the entry service
+client = LumoAuth(client_id="gateway-client", client_secret="…", org_id="acme-corp")
+txn = client.auth.request_transaction_token(
+    incoming_access_token, purpose="schedule-meeting", scopes=["calendar:read"]
+)
+requests.post(internal_url, headers={"Txn-Token": txn.token}, json=body)
+
+# In an internal service
+claims = verify_transaction_token(request.headers["Txn-Token"], issuer=ISSUER)
+print(claims.txn, claims.sub, claims.purp, claims.scopes, claims.requesting_workload)
+```
+
+- `request_transaction_token(subject_token, *, purpose=None, scopes=None)`
+  returns a `TransactionToken` with `token`, `expires_in` and
+  `issued_token_type`. `purpose` is 1 to 64 printable ASCII characters without
+  a space. `scopes` can only name scopes that the subject token holds.
+- The subject token is an access token by default. Pass
+  `subject_token_type=ID_TOKEN_TYPE` or `JWT_TOKEN_TYPE` for another kind. A
+  refresh token raises `LumoAuthValidationError`.
+- LumoAuth sets the audience and the lifetime, so the call has no argument
+  for them. An answer that is not a transaction token raises
+  `LumoAuthValidationError`.
+- An agent makes the same call as itself:
+  `agent.request_transaction_token(subject_token, purpose=...)`.
+- `verify_transaction_token(token, *, issuer=None, custom_domain=None)` checks
+  the header type `txn_token+jwt`, the signature with the organization's keys,
+  the issuer, the audience (the issuer followed by `/txn`) and the times. It
+  returns `TransactionTokenClaims` or raises `LumoAuthTokenError`. No check can
+  be switched off.
+- A transaction token is not an access token. `verify_access_token()` raises
+  for a transaction token, and `verify_transaction_token()` raises for an
+  access token. Send it in a header of its own, such as `Txn-Token`, and never
+  as a bearer token.
+- The API errors are `invalid_request` (transaction tokens are not switched
+  on), `unauthorized_client` (the application has no token exchange) and
+  `invalid_scope` (a scope that the subject token does not hold).
+
+### Identity assertions: access to another application without a second consent
+
+With Cross App Access, an application exchanges the user's ID token for an
+**identity assertion** (ID-JAG) that names the authorization server of another
+application. It presents the assertion there and gets an access token, and the
+user sees no second consent screen. LumoAuth can take both roles, and an
+administrator switches each role on for the organization.
+
+```python
+client = LumoAuth(client_id="agent-app", client_secret="…", org_id="acme-corp")
+
+# 1. At the identity provider: an assertion for the other authorization server
+assertion = client.auth.request_identity_assertion(
+    id_token, "https://auth.wiki-app.example.com", scopes=["mcp:read"],
+    resource="https://mcp.wiki-app.example.com",
+)
+
+# 2. At the organization that the assertion names: an access token
+wiki = LumoAuth(client_id="agent-app-at-wiki", client_secret="…", org_id="wiki-app")
+tokens = wiki.auth.redeem_identity_assertion(assertion)
+```
+
+- `request_identity_assertion(id_token, audience, *, scopes=None, resource=None)`
+  returns an `IdentityAssertion` with `assertion`, `expires_in`, `scope` and
+  `audience`. The audience is the issuer of the other authorization server,
+  exactly as its discovery document publishes it. The SDK sends it unchanged,
+  so a trailing slash counts.
+- `redeem_identity_assertion(assertion, *, scopes=None, dpop=None)` returns the
+  token answer. `scopes` asks for fewer scopes than the assertion carries, and
+  `dpop=` binds the access token to a key. The answer has no refresh token:
+  when the access token expires, request a new assertion and redeem it.
+- An assertion works once and lasts five minutes. The SDK does not cache it and
+  does not repeat a redeem call after an error.
+- Both calls need a client credential: a client secret, or `client_assertion=`.
+  A client without one raises `LumoAuthConfigError` before any request.
+- The API errors are `invalid_target` (no policy for the audience),
+  `invalid_scope`, `invalid_grant` (a replayed or expired assertion, an unknown
+  issuer, or a user who cannot be matched), `unauthorized_client` and
+  `access_denied`.
+
 ### Private key JWT: sign in without a secret
 
 An agent registered with the **Private key JWT** identity type has no client
@@ -1874,8 +2576,8 @@ print(signer.jwks())                                        # paste this into th
 
 agent = LumoAuthAgent(
     client_id="agt_0123456789abcdef",
-    private_key=open("agent-private-key.pem").read(),        # or set AGENT_PRIVATE_KEY
-    key_id="agent-2026-11",                                  # or set AGENT_KEY_ID
+    private_key=open("agent-private-key.pem").read(),        # or set LUMOAUTH_AGENT_PRIVATE_KEY
+    key_id="agent-2026-11",                                  # or set LUMOAUTH_AGENT_KEY_ID
 )
 agent.authenticate()
 ```
@@ -2021,10 +2723,10 @@ if not claims.has_scope("tools:read"): ...
   leeway by default), and `sub`. A test token (`token_use: "test"`) is
   refused. `alg: none` and HMAC algorithms are refused.
 - `AccessTokenClaims` has `sub`, `scopes`, `has_scope()`, `has_scopes()`,
-  `missing_scopes()`, `is_agent`, `agent_id`, `capabilities`,
+  `missing_scopes()`, `is_agent`, `agent_id`, `roles`, `capabilities`,
   `has_capability()`, the delegation chain (`act`, `act_chain`, `actor`,
-  `is_delegated`), `cnf`, `is_dpop_bound`, `exp`, `nbf`, `jti`, and the raw
-  `claims` and `header` dicts.
+  `is_delegated`), `cnf`, `is_dpop_bound`, `exp`, `nbf`, `jti`, the raw
+  `claims` and `header` dicts, and `token`, the verified token itself.
 - Every failure raises `LumoAuthTokenError`. Its `code` is stable:
   `TOKEN_EXPIRED`, `TOKEN_WRONG_AUDIENCE`, `TOKEN_WRONG_ISSUER`,
   `TOKEN_WRONG_TYPE`, `TOKEN_BAD_SIGNATURE`, `TOKEN_UNKNOWN_KEY`,
@@ -2056,31 +2758,79 @@ Hold an `AccessTokenVerifier(issuer, resource, ...)` yourself to control the
 JWKS cache (`jwks=` for pinned keys, `fetch=` for your own HTTP) and the replay
 cache. The module-level function keeps one verifier per issuer and resource.
 
-**FastAPI.** `require_access_token()` does all of this as a dependency. It
-reads the `Authorization` and `DPoP` headers, answers 401 with a
-`WWW-Authenticate` challenge or 403 `insufficient_scope`, and returns the
-claims. While LumoAuth's signing keys cannot be read it accepts no token and
-answers 503 `temporarily_unavailable`; the cause is in the `lumoauth.fastapi` log:
+The rules of a proof are the same in every LumoAuth SDK:
+
+- `jti` is a string of 16 to 512 characters.
+- `iat` is at most 60 seconds ahead of your clock and at most 60 seconds
+  behind it. `proof_max_age=` allows an older proof, up to 300 seconds, which
+  is LumoAuth's own limit. A higher value raises `LumoAuthConfigError`.
+- A `jti` that was seen before with the same key is refused. The replay cache
+  keeps each value for `proof_max_age` plus 60 seconds. A proof is refused
+  when the cache cannot record it.
+
+**FastAPI.** `require_access_token()` does all of this as a dependency, so
+your API accepts LumoAuth access tokens with one line of set-up:
 
 ```python
 from fastapi import Depends, FastAPI
 from lumoauth.fastapi import require_access_token, AccessTokenClaims
 
 app = FastAPI()
-auth = require_access_token(issuer="https://app.lumoauth.dev/orgs/acme-corp/api/v1",
-                            resource="https://mcp.example.com/mcp")
+auth = require_access_token(audience="https://api.acme.com")   # reads LUMOAUTH_URL and LUMOAUTH_ORG_ID
 
-@app.post("/mcp")
-def mcp(claims: AccessTokenClaims = Depends(auth)):
-    return {"sub": claims.sub}
+@app.get("/orders")
+def orders(caller: AccessTokenClaims = Depends(auth)):
+    return {"sub": caller.sub, "scopes": caller.scopes}
 ```
 
-For an organization on its own domain, pass `custom_domain=` in place of
-`issuer=`.
+- **The audience is required.** `audience` is the Resource URI of this API:
+  the value that a client sends as `resource` when it asks for a token, and
+  that the token carries in `aud`. For a registered MCP server it is the
+  server's Resource URI. Pass it, or set `LUMOAUTH_AUDIENCE`; the option wins.
+  Without it, `require_access_token()` raises `LumoAuthConfigError` when the
+  application starts. A token for another audience is refused, also when
+  LumoAuth signed it. This covers a token for LumoAuth's own API and a token
+  for another API of your organization.
+- **The issuer** comes from `base_url` and `org_id` (`LUMOAUTH_URL`,
+  `LUMOAUTH_ORG_ID`), or from `custom_domain` (`LUMOAUTH_CUSTOM_DOMAIN`). You
+  can pass `issuer=` in their place.
+- **The checks** run in your process: `typ` is exactly `at+jwt`, the
+  algorithm is asymmetric, the signature matches the organization's key set,
+  and `iss`, `aud`, `exp` and `nbf` are right (`clock_skew` is at most 60
+  seconds). A test token and an opaque token are refused. The dependency never
+  asks UserInfo whether a token is valid.
+- **DPoP.** A token with `cnf.jkt` must arrive as `Authorization: DPoP …`
+  with a proof for this request, at most 60 seconds old and not used before.
+  `require_dpop=True` refuses every token that is not DPoP-bound. Behind a
+  proxy that changes the host or the scheme, set
+  `public_origin="https://api.acme.com"`. The `htu` check then uses that
+  origin with the path of the request.
+- **Scopes.** `scopes=["orders:write"]` requires those scopes on every
+  request. They are compared exactly.
+- **The caller.** The dependency returns `AccessTokenClaims`, built from the
+  verified claims only: `sub`, `scope`, `scopes`, `client_id`, `is_agent`,
+  `agent_id`, `act_chain`, `roles`, `capabilities` and
+  `authorization_details`. `caller.token` is the token itself, for a call that
+  your API makes as the caller. It is not part of `repr`.
 
-Behind a reverse proxy, pass `request_url=` to rebuild the public URL that
-the client signed into the proof. Verification needs the `cryptography`
-package: `pip install "lumoauth[verify]"`.
+| Answer | When |
+|---|---|
+| 401, `WWW-Authenticate: Bearer` | The request has no `Authorization` header |
+| 401, `WWW-Authenticate: Bearer error="invalid_token"` | The token is refused. The header is `DPoP error="invalid_token"` for a DPoP-bound token. |
+| 403, `error="insufficient_scope"` with the scope list | The token lacks a required scope |
+| 503, `temporarily_unavailable` | LumoAuth's signing keys cannot be read. No token is accepted meanwhile. |
+
+The body and the header name the error code and nothing more, and they never
+repeat the token. The reason is in the `lumoauth.fastapi` log: a refused token
+at level `INFO`, with a stable code such as `TOKEN_WRONG_AUDIENCE`, and an
+unreadable key set at level `WARNING`. Pass
+`resource_metadata="https://api.acme.com/.well-known/oauth-protected-resource"`
+when you serve protected resource metadata. The challenge then names it.
+
+The replay cache of DPoP proofs is in the memory of one process. With several
+workers, pass `replay_cache=` with a `check_and_add(key, ttl)` method that
+they share. Verification needs the `cryptography` package:
+`pip install "lumoauth[verify]"`.
 
 ### Verify a JIT token in your API
 
@@ -2171,7 +2921,7 @@ lumo = LumoAuth(
     client_secret=os.environ["LUMOAUTH_CLIENT_SECRET"],
 )
 # The address that personal agents call, for example https://shop.example.com
-poppy = LumoAuthPoppy(lumo, public_origin=os.environ["PUBLIC_ORIGIN"])
+poppy = LumoAuthPoppy(lumo, public_origin=os.environ["LUMOAUTH_POPPY_PUBLIC_ORIGIN"])
 poppy.install(app)
 
 CATALOG = [{"sku": "trail-socks-3", "name": "Trail socks, pack of 3", "price": 18}]
@@ -2247,7 +2997,7 @@ import os
 from lumoauth import LumoAuth
 
 lumo = LumoAuth(org_id="acme-corp")  # reads LUMOAUTH_CLIENT_ID and LUMOAUTH_CLIENT_SECRET
-PUBLIC_ORIGIN = os.environ["PUBLIC_ORIGIN"].rstrip("/")  # for example https://shop.example.com
+PUBLIC_ORIGIN = os.environ["LUMOAUTH_POPPY_PUBLIC_ORIGIN"].rstrip("/")  # for example https://shop.example.com
 
 
 def handle(method, raw_path, headers):
@@ -2442,7 +3192,9 @@ LumoAuthError                        .message, .code
 │   ├── LumoAuthPermissionDeniedError 403, or the body code unauthorized_client or access_denied: not allowed; .required_scopes
 │   ├── LumoAuthNotFoundError        404: the resource does not exist
 │   └── LumoAuthRateLimitError       429: too many requests; .retry_after (seconds)
-│       └── LumoAuthBudgetExceededError the body code budget_exceeded (429): the agent's budget is used up
+│       ├── LumoAuthBudgetExceededError the body code budget_exceeded (429): the agent's budget is used up
+│       ├── LumoAuthLimitExceededError the body code limit_exceeded (429): the use would pass a limit of the organization; .limit
+│       └── LumoAuthTooManyPendingApprovalsError the body code too_many_pending_approvals (429); .scope, .max_pending, .pending
 ├── LumoAuthValidationError          bad input, or a response of the wrong shape; .issues
 │   └── LumoAuthTokenError           an access token or DPoP proof failed local verification; .code says why
 ├── LumoAuthConfigError              missing or invalid configuration
@@ -2463,12 +3215,23 @@ LumoAuthError                        .message, .code
   `retry_after` is the number of seconds until the spent window starts again.
   The class is a `LumoAuthRateLimitError`, so an `except
   LumoAuthRateLimitError` clause catches it too.
-- Four body codes choose the class whatever the HTTP status is, because the
-  OAuth endpoints answer them with `400` or `401` (RFC 6749 §5.2):
+- A 429 whose body code is `limit_exceeded` raises
+  `LumoAuthLimitExceededError`: a request for an approval or a redemption
+  would pass a limit that the organization set. `limit` is the limit object of the
+  answer. `retry_after` is the `retry_after` of the body, else the header,
+  and `None` for a limit per task.
+- A 429 whose body code is `too_many_pending_approvals` raises
+  `LumoAuthTooManyPendingApprovalsError`, with `scope`, `max_pending` and
+  `pending`. Both classes are a `LumoAuthRateLimitError`, and their message is
+  the server's description.
+- Six body codes choose the class whatever the HTTP status is. The OAuth
+  endpoints answer the first three with `400` or `401` (RFC 6749 §5.2):
   `invalid_client` raises `LumoAuthAuthenticationError`,
   `unauthorized_client` and `access_denied` raise
-  `LumoAuthPermissionDeniedError`, and `budget_exceeded` raises
-  `LumoAuthBudgetExceededError`. `status_code` keeps the status. The polls of
+  `LumoAuthPermissionDeniedError`, `budget_exceeded` raises
+  `LumoAuthBudgetExceededError`, `limit_exceeded` raises
+  `LumoAuthLimitExceededError`, and `too_many_pending_approvals` raises
+  `LumoAuthTooManyPendingApprovalsError`. `status_code` keeps the status. The polls of
   the device and CIBA grants raise `LumoAuthApprovalDeniedError` for
   `access_denied` instead.
 - `message` comes from `error_description`, `message`, `detail` or `error`.
@@ -2501,6 +3264,11 @@ The SDK raises `LumoAuthPermissionDeniedError`. Its `required_scopes` is
 `["authz:read"]` and its `code` is `forbidden`. For any other 403,
 `required_scopes` is an empty list.
 
+**Redirects.** The SDK follows a redirect only to the origin (scheme, host
+and port) of the request, and at most five times. A redirect to another
+origin raises `LumoAuthNetworkError`, and the SDK sends no second request,
+because the headers and the body of a request can hold a credential.
+
 **Compatibility with older code.** Earlier releases raised built-in
 exceptions. To keep old `except` clauses working:
 
@@ -2528,6 +3296,9 @@ LumoAuth(*, api_key=None, base_url=None, org_id=None, token_provider=None,
 | `refresh_token(refresh_token, *, client_id, client_secret=None, scopes=None, dpop=None, client_assertion=None, client_attestation=None, authorization_details=None)` | Refreshes an access token | the same |
 | `client_credentials(client_id, client_secret=None, scopes=None, dpop=None, *, client_assertion=None, resource=None, client_attestation=None)` | Client-credentials grant; `dpop` (a `DpopProofSigner`) makes the token DPoP-bound; `resource` (RFC 8707) becomes the token's `aud`; one of `client_secret`, `client_assertion` (a JWT, a `ClientAssertionSigner` or a function) and `client_attestation` | form body, or the attestation headers |
 | `token_exchange(subject_token, *, actor_token=None, audience=None, scopes=None, subject_token_type=ACCESS_TOKEN_TYPE, actor_token_type=ACCESS_TOKEN_TYPE, resource=None, dpop=None, client_id=None, client_secret=None, client_assertion=None, client_auth_method="client_secret_basic", client_attestation=None)` | RFC 8693 token exchange; `resource` becomes `aud`; `dpop` binds the new token; `client_id` with `client_secret` or `client_assertion` authenticates an application | form body, or HTTP Basic |
+| `request_transaction_token(subject_token, *, purpose=None, scopes=None, subject_token_type=ACCESS_TOKEN_TYPE, client_id=None, client_secret=None, client_assertion=None, client_auth_method="client_secret_basic", client_attestation=None, dpop=None)` | Exchanges the token of an incoming request for a transaction token; returns `TransactionToken` (`token`, `expires_in`, `issued_token_type`) | [client authentication](#client-authentication-of-an-application) |
+| `request_identity_assertion(id_token, audience, *, scopes=None, resource=None, client_id=None, client_secret=None, client_assertion=None, client_auth_method="client_secret_basic", client_attestation=None)` | Exchanges the user's ID token for an identity assertion (ID-JAG) for another authorization server; returns `IdentityAssertion` (`assertion`, `expires_in`, `scope`, `audience`) | a client credential |
+| `redeem_identity_assertion(assertion, *, scopes=None, client_id=None, client_secret=None, client_assertion=None, client_auth_method="client_secret_basic", client_attestation=None, dpop=None)` | Presents an identity assertion at this organization; returns the token answer, with `refresh_token` always `None` | a client credential |
 | `revoke(token, *, token_type_hint=None, client_id=None, client_secret=None, client_assertion=None, client_attestation=None)` | Revokes an access or refresh token | form body; or `private_key_jwt` / attestation |
 | `introspect(token, *, token_type_hint=None, client_id=None, client_secret=None, client_assertion=None, client_attestation=None, client_auth_method="client_secret_basic")` | RFC 7662 introspection; returns `TokenIntrospection` (`active`, `scope`, `scopes`, `client_id`, `sub`, `username`, `token_type`, `exp`, `iat`, `nbf`, `iss`, `aud`, `audiences`, `jti`, `act`, `raw`); `active=False` is a result, not an error | [client authentication](#client-authentication-of-an-application) |
 | `device_authorization(*, client_id=None, scope=None, resource=None, client_secret=None, client_assertion=None, client_attestation=None, client_auth_method="client_secret_basic")` | Starts the RFC 8628 device grant; returns `DeviceAuthorization` (`device_code`, `user_code`, `verification_uri`, `verification_uri_complete`, `expires_in`, `interval`, `raw`) | public `client_id`, or [client authentication](#client-authentication-of-an-application) |
@@ -2595,26 +3366,33 @@ needs `authz:check`. Passing both raises `LumoAuthValidationError`.
 | `info()` | The userinfo claims of the agent |
 | `capabilities()` | The agent's capability slugs |
 | `budget()` | The agent's budget policy (`{}` when none) |
+| `report_usage(tokens=0, cost_usd=0.0)` | Reports model usage of the calling agent; returns `recorded` and `budget` |
+| `report_tool_calls(calls)` | Sends tool-call receipts (`ToolCallReceipt` or mappings) in requests of 50; returns the number recorded |
+| `start_enrollment(capabilities, *, key, name=None, host="other", host_label=None, delegation=False)` | Starts an enrollment by code for a new key; returns `EnrollmentStart`. No credential |
+| `poll_enrollment(enrollment_code)` | Asks once whether the enrollment was approved; returns `EnrollmentResult` or `EnrollmentPending`. No credential |
 
 #### `client.approvals`
 
 | Method | What it does |
 |---|---|
-| `create(*, task_id, reason, on_behalf_of, impact="medium", meta=None)` | Creates a request; the result contains `approval_token`, or the status `email_fallback_sent` and no token |
-| `get_status(token)` | The current status `dict` |
+| `create(*, task_id, reason, on_behalf_of=None, impact="medium", meta=None, authorization_details=None, expires_in=None)` | Creates a request; the result contains `approval_token`, `delivery`, `approval_url` and `max_uses`, or the status `email_fallback_sent` and no token. Without `on_behalf_of`, LumoAuth asks the owner of the agent |
+| `get_status(token)` | The current status `dict`, with `max_uses`, `uses_remaining` and `redeemable_until` when LumoAuth answers them |
+| `redeem(token, *, call=None, call_sha256=None, amount=None, currency=None)` | Redeems one use right before the action; returns `ApprovalRedemption` only for 200 with `redeemed: true`, raises in every other case, and is never repeated by the SDK. `require()` makes this call by itself |
 | `wait(token, *, poll_interval_s=1.5, timeout_s=90.0)` | Polls until the status is no longer `pending` |
-| `require(*, task_id, reason, on_behalf_of, impact="medium", meta=None, poll_interval_s=1.5, timeout_s=90.0)` | `create` and `wait` together; returns `ApprovalResult`, or raises `LumoAuthApprovalNotDeliveredError` |
+| `require(*, task_id, reason, on_behalf_of=None, impact="medium", meta=None, authorization_details=None, expires_in=None, call=None, redeem=True, on_created=None, poll_interval_s=1.5, timeout_s=90.0)` | Creates the request, waits and redeems one use; returns an `ApprovalResult` with `redemption` only for an approval, and raises for every other outcome (see [Human approvals](#human-approvals)). `call` binds the approval to one call, and `redeem=False` switches the redemption off |
+| `request_and_wait(*, task_id, reason, on_behalf_of=None, impact="medium", meta=None, authorization_details=None, expires_in=None, call=None, on_created=None, poll_interval_s=1.5, timeout_s=90.0)` | Creates the request and waits; returns the outcome (`approved`, `denied`, `expired` or `pending`) as an `ApprovalResult`. Check `approved`. It never redeems |
 
 #### `client.jit`
 
 | Method | What it does |
 |---|---|
-| `create_task(*, name=None, task_type=None, on_behalf_of=None)` | Creates a task |
+| `create_task(*, name=None, task_type=None, on_behalf_of=None, parent_task_id=None)` | Creates a task; `parent_task_id` names the task that it is a part of |
 | `complete_task(task_id)` | Completes a task and revokes its JIT tokens |
 | `evaluate_task(task_id, *, result="completed", notes=None)` | Closes a task with an outcome |
 | `request(task_id, authorization_details, *, justification=None, ttl=300)` | Requests a permission; `ttl` is capped at 900 |
 | `get_status(request_id)` | The status of a request |
 | `get_token(request_id)` | The token response for an approved request |
+| `redeem(*, token=None, grant_id=None, call=None, call_sha256=None, amount=None, currency=None)` | Redeems one use of a JIT grant right before the action, with the JIT token as the credential or with the agent's credential and `grant_id`; returns `JitRedemption` only for 200 with `redeemed: true`, and is never repeated by the SDK |
 | `pending()` | Requests that are pending review; a user token with `jit:approve` |
 
 #### `client.delegation`
@@ -2663,21 +3441,30 @@ never with the API key or the token. The application needs the
 ```python
 LumoAuthAgent(base_url=None, org_id=None, client_id=None, client_secret=None,
               skip_cert_validation=False, dpop=None, private_key=None, key_id=None,
-              issuer=None, custom_domain=None)
+              issuer=None, custom_domain=None, profile=None, home=None,
+              traceparent_provider=None, report_usage_automatically=None, api_key=None)
 ```
 
 `dpop` is `True` (ephemeral ES256 key), a `DpopKey` or a `DpopProofSigner`.
 
 | Member | What it does |
 |---|---|
-| `authenticate(scopes=None)` | Client-credentials sign-in; returns `True` or `False` |
-| `ensure_authenticated()` | Signs in again when the token is missing or about to expire |
+| `authenticate(scopes=None)` | Client-credentials sign-in; returns `True`, raises when the sign-in fails |
+| `ensure_authenticated()` | Signs in again when the token is missing or about to expire; returns `True` or raises |
+| `authentication` | How the agent authenticates: `api_key`, `enrollment`, `private_key_jwt`, `client_secret` or `none` |
 | `access_token`, `token_type`, `token_scopes`, `agent_info` | Current token, its type (`Bearer` or `DPoP`), granted scopes and cached userinfo |
 | `get_agent_info()` | Identity, capabilities and budget from userinfo |
 | `has_capability(capability)` | `True` when the agent has the capability |
 | `get_budget_status()`, `is_budget_exhausted()` | Budget policy, and whether today's budget is used up |
 | `ask(action, context=None, *, traceparent=None)`, `is_allowed(...)` | Ask API |
 | `get_identity()` | `GET /agents/me` |
+| `track_usage(usage, cost_usd=0.0)`, `flush_usage()`, `reports_usage_automatically` | Usage tracking, off by default: adds a token count or a model answer to the pending total; reports the total now; whether tracking is on |
+| `report_usage(tokens=0, cost_usd=0.0)` | Reports usage now, with or without usage tracking |
+| `report_tool_calls(calls)` | Sends tool-call receipts (`ToolCallReceipt` or mappings); returns the number recorded |
+| `start_user_authorization(authorization_details, *, login_hint=None, id_token_hint=None, binding_message=None, requested_expiry=None, requested_ttl=None)` | Starts an agent's request to a user; returns `BackchannelAuthorization` |
+| `poll_user_authorization(auth_req_id)` | Asks once; returns `UserAuthorization` or `UserAuthorizationPending`, raises for a denial or an expired request |
+| `require_user_authorization(authorization_details, *, login_hint=None, id_token_hint=None, binding_message=None, requested_expiry=None, requested_ttl=None, on_pending=None)` | Starts the request and waits; returns `UserAuthorization` only after an approval |
+| `request_transaction_token(subject_token, *, purpose=None, scopes=None, subject_token_type=ACCESS_TOKEN_TYPE)` | A transaction token, requested as the agent; returns `TransactionToken` |
 | `authorize_mcp_tool(server_id, tool)` | Asks whether this agent may run a tool on a registered MCP server; returns `AgentMcpToolDecision` |
 | `list_connections()` | The token vault connections that this agent may use (no secrets) |
 | `get_connection_token(connection_id, *, user_id=None)` | A third-party access token from the token vault; returns `ConnectionToken` |
@@ -2696,10 +3483,10 @@ JITContext(agent, *, delegated_token=None)
 
 | Method | What it does |
 |---|---|
-| `delegate_on_behalf_of(user_token)` | Exchanges the user's token so that later calls act for the user |
-| `create_task(*, name=None, task_type=None, on_behalf_of=None)` | Creates the task; returns its ID |
+| `delegate_on_behalf_of(user_token)` | Exchanges the user's token so that later calls act for the user; raises when LumoAuth refuses |
+| `create_task(*, name=None, task_type=None, on_behalf_of=None, parent_task_id=None)` | Creates the task; returns its ID. `parent_task_id` names the task that this task is a part of; `jit.parent_task_id` holds the recorded parent |
 | `request_permission(authorization_details, *, justification=None, ttl=300, wait_for_approval=True, poll_interval=5, poll_timeout=300)` | Requests a permission and, by default, waits for review |
-| `get_token(request_id)` | Returns the JIT token string |
+| `get_token(request_id)` | Returns the JIT token string; raises `LumoAuthApprovalDeniedError` for a request that this context saw end without an approval |
 | `call(jit_token, method, url, *, data=None, timeout=30)` | Calls an API with a JIT token |
 | `call_with_escalation(method, url, *, justification=…, data=None, timeout=30)` | Requests a missing permission on 403 and retries once |
 | `evaluate_task(task_id=None, *, result="completed", notes=None)` | Closes a task with an outcome |
@@ -2763,14 +3550,17 @@ a query string.
 
 | Name | What it does |
 |---|---|
-| `verify_access_token(token, *, issuer=None, resource, jwks=None, fetch=None, clock_skew=60, require_dpop=False, dpop=None, replay_cache=None, now=None, custom_domain=None)` | Verifies a LumoAuth access token; returns `AccessTokenClaims` or raises `LumoAuthTokenError`. Pass `issuer`, or `custom_domain` for an organization on its own domain |
-| `AccessTokenVerifier(issuer=None, resource=None, *, jwks=None, fetch=None, jwks_uri=None, clock_skew=60, require_dpop=False, replay_cache=None, proof_max_age=300, custom_domain=None)` | A verifier with its own JWKS and replay caches; `verify(token, *, dpop=None)` |
+| `verify_access_token(token, *, issuer=None, resource, jwks=None, fetch=None, clock_skew=60, require_dpop=False, dpop=None, replay_cache=None, now=None, custom_domain=None, proof_max_age=60)` | Verifies a LumoAuth access token; returns `AccessTokenClaims` or raises `LumoAuthTokenError`. Pass `issuer`, or `custom_domain` for an organization on its own domain |
+| `AccessTokenVerifier(issuer=None, resource=None, *, jwks=None, fetch=None, jwks_uri=None, clock_skew=60, require_dpop=False, replay_cache=None, proof_max_age=60, custom_domain=None)` | A verifier with its own JWKS and replay caches; `verify(token, *, dpop=None)` |
 | `AccessTokenClaims` | `sub`, `iss`, `aud`, `exp`, `nbf`, `jti`, `scopes`, `scope`, `has_scope()`, `has_scopes()`, `missing_scopes()`, `is_agent`, `agent_id`, `capabilities`, `has_capability()`, `act`, `act_chain`, `actor`, `is_delegated`, `cnf`, `dpop_thumbprint`, `is_dpop_bound`, `token_use`, `claims`, `header` |
 | `DpopRequest(method, url, proof, scheme="DPoP", nonce=None)` | What the incoming request carried, for the DPoP check |
 | `InMemoryReplayCache`, `ReplayCache` | The default `jti` cache, and the protocol (`check_and_add(key, ttl) -> bool`) for your own |
 | `JwksCache(issuer, *, jwks=None, fetch=None, jwks_uri=None, ttl=3600)` | Discovery plus JWKS cache with one refetch on an unknown `kid` |
 | `verify_jit_token(token, *, issuer=None, org_id=None, custom_domain=None, caller=None, jwks=None, fetch=None, clock_skew=60, now=None)` | Verifies a LumoAuth JIT token; returns `JitTokenClaims` or raises `LumoAuthTokenError` (`JIT_TOKEN_INVALID`, `JIT_TOKEN_NOT_FOR_CALLER`) |
 | `JitTokenVerifier(issuer=None, *, org_id=None, custom_domain=None, jwks=None, fetch=None, clock_skew=60)` | A JIT token verifier with its own JWKS cache; `verify(token, *, caller=None)` |
+| `verify_transaction_token(token, *, issuer=None, custom_domain=None, jwks=None, fetch=None, clock_skew=60, now=None)` | Verifies a transaction token; returns `TransactionTokenClaims` or raises `LumoAuthTokenError` |
+| `TransactionTokenVerifier(issuer=None, *, custom_domain=None, jwks=None, fetch=None, jwks_uri=None, clock_skew=60)` | A transaction token verifier with its own JWKS cache; `verify(token)` |
+| `TransactionTokenClaims` | `txn`, `sub`, `iss`, `aud`, `exp`, `iat`, `purp`, `azd`, `req_ctx`, `scopes`, `requesting_workload`, `claims` |
 | `JitTokenClaims` | `authorization_details`, `covers(type, *, actions=None, locations=None, identifier=None)`, `subject`, `agent_id`, `exp`, `jti`, `task_id`, `request_id`, `claims` |
 
 ### `lumoauth.jar`, `lumoauth.jarm`, `lumoauth.client_attestation`
@@ -2790,8 +3580,17 @@ a query string.
 | Name | What it does |
 |---|---|
 | `require_capability(capability)` | Decorator for `LumoAuthAgent` methods; raises `PermissionError` when the capability is missing |
-| `require_approval(agent, *, task_id, reason, on_behalf_of, impact="medium", meta=None, poll_interval_s=1.5, timeout_s=90)` | Sends a push approval and polls until it is answered; returns `ApprovalResult` |
-| `ApprovalResult` | Frozen dataclass: `status`, `token`, `task_id`, `impact`, `reason`, `responded_at`, `approved_by` (`{"user_id": …}` or `None`) |
+| `require_approval(agent, *, task_id, reason, on_behalf_of=None, impact="medium", meta=None, authorization_details=None, expires_in=None, call=None, redeem=True, on_created=None, poll_interval_s=1.5, timeout_s=90)` | Asks a person, waits and redeems one use; returns an `ApprovalResult` only for an approval, and raises for every other outcome |
+| `request_approval_and_wait(agent, *, task_id, reason, on_behalf_of=None, impact="medium", meta=None, authorization_details=None, expires_in=None, call=None, on_created=None, poll_interval_s=1.5, timeout_s=90)` | Asks a person and waits; returns the outcome as an `ApprovalResult` whose `approved` you check. It never redeems |
+| `call_digest(name, arguments=None)` | The digest of one exact call (`call_sha256`): lower-case hex SHA-256 of the RFC 8785 text of `{"arguments": …, "name": …}` |
+| `ToolCallReceipt(tool, decision, server_id=None, outcome=None, duration_ms=None, arguments_sha256=None, audit_id=None, occurred_at=<now>, error_code=None, action_id=None, task_id=None, traceparent=None)` | One tool call for `report_tool_calls()`; `ToolCallReceipt.for_call(tool, decision, *, arguments=None, **fields)` stores the digest of the arguments; `to_json()` |
+| `arguments_sha256(arguments)` | The hex SHA-256 digest of the canonical JSON of a tool call's arguments |
+| `tokens_from_usage(answer)` | The total token count of a model answer of a common shape, or 0 |
+| `UserAuthorization`, `UserAuthorizationPending` | The answers of `poll_user_authorization()`: the JIT token with `authorization_details`, `jit_request_id` and `task_id`; or `slow_down` and `description` |
+| `TRANSACTION_TOKEN_TYPE`, `TRANSACTION_TOKEN_TYP`, `IDENTITY_ASSERTION_TOKEN_TYPE`, `IDENTITY_ASSERTION_TYP` | The token type URIs and the `typ` header values of transaction tokens and identity assertions |
+| `ApprovalResult` | Frozen dataclass: `status`, `token`, `task_id`, `impact`, `reason`, `responded_at`, `approved_by` (`{"user_id": "<UUID>"}` or `None`), `delivery`, `approval_url`, `max_uses`, `uses_remaining`, `redeemable_until`, `authorization_details`, `redemption` (the use that `require` redeemed, or `None`), and the property `approved` (`True` only for the status `approved`) |
+| `ApprovalRedemption` | The answer of `approvals.redeem()`: `use`, `max_uses`, `uses_remaining`, `expires_at`, `authorization_details`, `call_sha256`, `amount`, `currency`, `raw` |
+| `JitRedemption` | The answer of `jit.redeem()`: `grant_id`, `agent_id`, `task_id`, `authorization_details`, `call_sha256`, `amount`, `currency`, `use`, `max_uses`, `uses_remaining`, `expires_at`, `raw` |
 
 ### `lumoauth.fastapi`
 
@@ -2801,11 +3600,11 @@ a query string.
 | `LumoAuthFastAPI(base_url=None, organization=None, client_id, client_secret=None, …, end_session_on_logout=True, use_par=False, response_mode=None, client_assertion=None, client_attestation=None, request_object_key=None, dpop=None, logout_allowed_origins=(), authorization_details=None)` | The same options as `lumo_auth_router()`, as an object; `Depends(lumo.access_token)` and `Depends(lumo.api_client)` |
 | `SessionApiClient` | From `Depends(lumo.api_client)`: `request(method, url, **kwargs)` with the user's token (DPoP proof per request, one `use_dpop_nonce` retry), `headers(method, url)`, `token_type` |
 | `lumo.router()` | Builds the router from the configuration |
-| `lumo.access_token(request)` | Dependency that returns the user's access token, refreshed when it expires in less than 60 seconds; answers 401 or 503 |
+| `lumo.access_token(request)` | Dependency that returns the user's access token, refreshed when it expires in less than 60 seconds; answers 401, and 502 or 503 when LumoAuth gave no result |
 | `lumo.end_session_url(*, id_token_hint=None, post_logout_redirect_uri=None, state=None)` | The end-session URL of the organization |
 | `get_current_user(request)` | Dependency that returns `User` or `None` |
 | `require_auth(scopes=None)` | Dependency factory that answers 401 or 403 |
-| `require_access_token(*, issuer=None, resource, scopes=None, require_dpop=False, verifier=None, jwks=None, fetch=None, clock_skew=60, replay_cache=None, request_url=None, custom_domain=None)` | Dependency factory for resource servers: verifies the incoming LumoAuth token (and its DPoP proof) and returns `AccessTokenClaims`; answers 401 with `WWW-Authenticate`, 403 `insufficient_scope`, or 503 while LumoAuth's signing keys cannot be read |
+| `require_access_token(*, audience=None, scopes=None, require_dpop=False, base_url=None, org_id=None, custom_domain=None, issuer=None, public_origin=None, resource_metadata=None, verifier=None, jwks=None, fetch=None, clock_skew=60, replay_cache=None, request_url=None, resource=None, proof_max_age=60)` | Dependency factory for an API that accepts LumoAuth access tokens: verifies the token (and its DPoP proof) locally and returns `AccessTokenClaims`. `audience` is required (or `LUMOAUTH_AUDIENCE`); `resource` is its earlier name. Answers 401 with `WWW-Authenticate`, 403 `insufficient_scope`, or 503 while LumoAuth's signing keys cannot be read |
 | `parse_authorization(value)` | Splits an `Authorization` header into `("Bearer" or "DPoP", token)` |
 | `User` | Pydantic model of the signed-in user |
 | `LumoAuthPoppy(client, *, public_origin)` | Helper for routes that personal agents call. `client` is a `LumoAuth` client with `client_id` and `client_secret`; a missing `public_origin` raises `LumoAuthConfigError` |
@@ -2825,17 +3624,17 @@ a query string.
 | `LumoAuthPermissionDeniedError` from `permissions.list()`, with `required_scopes == ["authz:read"]` | The token lacks `authz:read`, or the client uses an API key | Request `authz:read` at sign-in; API keys cannot hold it |
 | 403 from ABAC with `required_scopes` set | The user token lacks `abac:read` or `abac:write` | Add the scope to the client and request it |
 | `agents.me()` returns an empty `capabilities` list | A user token without `authz:read` | Request `authz:read`, or call with an agent credential |
-| 403 `INSUFFICIENT_PERMISSIONS` from `zanzibar.expand()` or from a check with `user_id` / `agent_id` | The caller lacks `authz:check` | Grant the `authz:check` scope or the `authz.check` permission |
+| 403 `INSUFFICIENT_PERMISSIONS` from `zanzibar.expand()` or from a check with `user_id` / `agent_id` | The caller lacks `authz:check` | Grant the `authz:check` scope |
 | 404 `SUBJECT_NOT_FOUND` from a check with `user_id` | The ID is not a LumoAuth user UUID in your organization, for example an email or your app's own user ID | Pass the user's LumoAuth ID (the `sub` claim) |
 | `invalid_grant` from a token exchange | The declared token type does not match the token. Or the subject is no longer active. Or the subject is a JIT token. | Declare the right type; use an active user's or agent's token |
 | 400 `invalid_request` when an agent exchanges a refresh token for a user | A refresh token cannot be the subject of an on-behalf-of exchange | Exchange the user's access token or ID token |
 | 403 `test_token_not_accepted` from approvals | The agent uses a portal test token | Use the agent's real credentials |
-| `require_approval()` returns status `pending` | `timeout_s` passed before anybody answered | Raise `timeout_s`, or poll later with `approvals.get_status()` |
+| `require_approval()` raises `LumoAuthApprovalTimeoutError` and `err.result.status` is `pending` | `timeout_s` passed before anybody answered | Raise `timeout_s`, or poll later with `approvals.get_status(err.result.token)` |
 | `LumoAuthRateLimitError` (429) | Too many requests | Wait `err.retry_after` seconds, then retry |
 | `LumoAuthBudgetExceededError` (429, code `budget_exceeded`) | The agent used up a limit of its budget | Wait `err.retry_after` seconds (the start of the next window), or raise the limit on the agent |
 | `LumoAuthConfigError: org_id is required` | The call is org-scoped and no slug is set | Pass `org_id` or set `LUMOAUTH_ORG_ID`. For an organization on its own domain, pass `custom_domain` |
 | Every call to an organization on its own domain answers 404 | The domain is set as `base_url`, so the paths carry `/orgs/...` | Pass the domain as `custom_domain`, not as `base_url` |
-| `authenticate()` returns `False` | Wrong client ID or secret, or the agent is suspended | Check the credentials; the log contains the HTTP status |
+| `authenticate()` raises `LumoAuthAuthenticationError` | Wrong client ID or secret, or the agent is suspended | Check the credentials; `status_code` and `code` of the error hold LumoAuth's answer |
 | FastAPI `/auth/login` answers 500 `session_middleware_missing` | `SessionMiddleware` is not added | Add `SessionMiddleware` before the router |
 | After `/auth/logout` the user stays on LumoAuth's signed-out page | The absolute form of `post_logout_redirect` is not a registered post-logout redirect URI of the application | Add it under **Logout** in the application's configuration |
 | The sign-in completes, but the next page is signed out again; the log shows a warning from `lumoauth.fastapi` about the cookie size | The session cookie is larger than the 4096 bytes that browsers keep | Request fewer scopes, or use a session middleware that keeps the data on the server |
@@ -2869,7 +3668,7 @@ Without a local Python environment, run them in Docker:
 
 ```bash
 docker run --rm -v "$PWD":/src -w /src python:3.12 \
-  sh -c 'pip install -q requests pytest cryptography fastapi httpx && PYTHONPATH=src python -m pytest -q'
+  sh -c 'pip install -q requests pytest cryptography fastapi itsdangerous httpx && PYTHONPATH=src python -m pytest -q'
 ```
 
 The contract tests read `../sdk-contract`, or the path in `LUMO_SDK_CONTRACT`.
@@ -2877,7 +3676,15 @@ They are skipped when neither exists.
 
 ## Changelog
 
+The notes for each release are in the [`release-notes`](release-notes) folder.
+
 ### Unreleased
+
+The next release is a major version. Its changes are in
+[`release-notes/unreleased.md`](release-notes/unreleased.md), with one
+migration line for each breaking change.
+
+### Up to 2.0.0
 
 - **Security:** `return_to` of the FastAPI login route is refused when it contains a
   backslash, a tab or a line break. A browser reads such a path as the address of another

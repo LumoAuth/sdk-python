@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional, Protocol, Tuple, runtime_checkable
 
 import requests
 
-from lumoauth._http import HttpClient
+from lumoauth._http import HttpClient, refuse_api_key_agent
 from lumoauth.dpop import DpopProofSigner, signer_for_token
 from lumoauth.errors import (
     LumoAuthApiError,
@@ -123,6 +123,7 @@ class DelegationChain:
             verify_tls=self._verify_tls,
             # The agent's custom domain, when it has one: same host, same paths.
             custom_domain=getattr(agent, "custom_domain", None),
+            traceparent_provider=getattr(agent, "traceparent_provider", None),
         )
         self._resource = DelegationResource(self._http)
 
@@ -343,6 +344,7 @@ class DelegationChain:
             LumoAuthApiError: If the token exchange request fails
                 (subclasses ``RuntimeError``).
         """
+        refuse_api_key_agent(self._agent, "DelegationChain.exchange()")
         self._agent.ensure_authenticated()
 
         user = self._ensure_user_token(session_id)
@@ -458,6 +460,7 @@ class DelegationChain:
                 (status 400, code ``invalid_request``, message starting with
                 "Delegation chain too deep"). Subclasses ``RuntimeError``.
         """
+        refuse_api_key_agent(self._agent, "DelegationChain.delegate_to_sub_agent()")
         our_token = self._delegated_tokens.get(session_id)
         if not our_token:
             our_token = self.exchange(session_id)

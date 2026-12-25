@@ -48,6 +48,41 @@ fastapi = [
     "fastapi>=0.110.0",
     "itsdangerous>=2.1.2",
 ]
+# LumoAuth Guard (lumoauth.guard). `guard` holds what set-up and the Guard itself
+# need; each framework extra adds the framework that its adapter was tested with.
+guard = [
+    "cryptography>=41.0",
+]
+langgraph = [
+    "cryptography>=41.0",
+    "langchain-core>=1.0.0",
+    "langgraph>=1.0.0",
+]
+openai-agents = [
+    "cryptography>=41.0",
+    "openai-agents>=0.25.0",
+]
+pydantic-ai = [
+    "cryptography>=41.0",
+    "pydantic-ai-slim>=2.16",
+]
+crewai = [
+    "cryptography>=41.0",
+    "crewai>=1.15.16",
+]
+claude-agent-sdk = [
+    "cryptography>=41.0",
+    "claude-agent-sdk>=0.2.177",
+]
+google-adk = [
+    "cryptography>=41.0",
+    "google-adk>=1.16.0",
+]
+llamaindex = [
+    "cryptography>=41.0",
+    "llama-index-core>=0.14.7",
+    "llama-index-workflows>=2.22.2",
+]
 dev = [
     "pytest>=7.0",
     # AAuth tests exercise Ed25519 signing; without this they are skipped.

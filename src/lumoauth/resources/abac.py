@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Mapping, Optional
 
+from lumoauth._decisions import is_allowed_answer
 from lumoauth._http import HttpClient
 from lumoauth.errors import LumoAuthValidationError
 
@@ -69,7 +70,7 @@ class AbacResource:
         context: Optional[Mapping[str, Any]] = None,
     ) -> bool:
         """Shorthand for :meth:`check` returning just ``True``/``False``."""
-        return bool(self.check(resource_type, action, resource_id, context).get("allowed", False))
+        return is_allowed_answer(self.check(resource_type, action, resource_id, context))
 
     def check_bulk(
         self,

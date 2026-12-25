@@ -60,7 +60,12 @@ DPoP-bound tokens (RFC 9449) and verifying tokens in your MCP server::
 
 from lumoauth.aauth import AAuthClient
 from lumoauth.agent import LumoAuthAgent
-from lumoauth.approval import ApprovalResult, require_approval
+from lumoauth.approval import (
+    ApprovalRedemption,
+    ApprovalResult,
+    request_approval_and_wait,
+    require_approval,
+)
 from lumoauth.capabilities import (
     any_capability_covers,
     capability_covers,
@@ -72,6 +77,13 @@ from lumoauth.client_attestation import ClientAttestation
 from lumoauth.decorators import require_capability
 from lumoauth.delegation import DelegationChain
 from lumoauth.dpop import DpopKey, DpopProofSigner
+from lumoauth.enrollment import (
+    EnrollmentCode,
+    EnrollmentPending,
+    EnrollmentResult,
+    EnrollmentStart,
+    StoredEnrollment,
+)
 from lumoauth.errors import (
     LumoAuthApiError,
     LumoAuthApprovalDeniedError,
@@ -81,25 +93,39 @@ from lumoauth.errors import (
     LumoAuthBudgetExceededError,
     LumoAuthConfigError,
     LumoAuthError,
+    LumoAuthLimitExceededError,
     LumoAuthNetworkError,
     LumoAuthNotFoundError,
     LumoAuthPermissionDeniedError,
     LumoAuthRateLimitError,
     LumoAuthTokenError,
+    LumoAuthTooManyPendingApprovalsError,
     LumoAuthValidationError,
 )
+from lumoauth._canonical import call_digest
 from lumoauth.id_token import IdTokenClaims, IdTokenVerifier, verify_id_token
 from lumoauth.jarm import AuthorizationResponse, AuthorizationResponseVerifier, verify_authorization_response
 from lumoauth.jit import JITContext
+from lumoauth.resources.jit import JitRedemption
 from lumoauth.resources.agents import AgentMcpToolDecision, ConnectionToken, WorkloadAttestation
 from lumoauth.resources.auth import (
     BackchannelAuthorization,
     ClientRegistration,
     DeviceAuthorization,
     PushedAuthorizationRequest,
+    IDENTITY_ASSERTION_TOKEN_TYPE,
+    IDENTITY_ASSERTION_TYP,
+    TRANSACTION_TOKEN_TYP,
+    TRANSACTION_TOKEN_TYPE,
+    IdentityAssertion,
     TokenIntrospection,
+    TransactionToken,
+    UserAuthorization,
+    UserAuthorizationPending,
     WorkloadGrant,
 )
+from lumoauth.receipts import ToolCallReceipt, arguments_sha256
+from lumoauth.usage import tokens_from_usage
 from lumoauth.resources.mcp import McpToken, McpToolDecision
 from lumoauth.resources.poppy import (
     POPPY_FORWARDED_HEADERS,
@@ -110,14 +136,18 @@ from lumoauth.resources.poppy import (
     PoppyVerification,
     build_poppy_verify_body,
 )
+from lumoauth.trace import is_valid_traceparent, new_traceparent, trace_id_of
 from lumoauth.verify import (
     AccessTokenClaims,
     AccessTokenVerifier,
     DpopRequest,
     JitTokenClaims,
     JitTokenVerifier,
+    TransactionTokenClaims,
+    TransactionTokenVerifier,
     verify_access_token,
     verify_jit_token,
+    verify_transaction_token,
 )
 
 __all__ = [
@@ -136,6 +166,36 @@ __all__ = [
     "capability_covers",
     "any_capability_covers",
     "require_approval",
+    "request_approval_and_wait",
+    # Tool-call receipts and usage tracking
+    "ToolCallReceipt",
+    "arguments_sha256",
+    "tokens_from_usage",
+    # Agent CIBA
+    "UserAuthorization",
+    "UserAuthorizationPending",
+    # Transaction tokens
+    "TRANSACTION_TOKEN_TYPE",
+    "TRANSACTION_TOKEN_TYP",
+    "TransactionToken",
+    "TransactionTokenClaims",
+    "TransactionTokenVerifier",
+    "verify_transaction_token",
+    # Identity Assertion Authorization Grant
+    "IDENTITY_ASSERTION_TOKEN_TYPE",
+    "IDENTITY_ASSERTION_TYP",
+    "IdentityAssertion",
+    # W3C Trace Context
+    "new_traceparent",
+    "trace_id_of",
+    "is_valid_traceparent",
+    # Agent enrollment by code
+    "EnrollmentCode",
+    "EnrollmentPending",
+    "EnrollmentResult",
+    "EnrollmentStart",
+    "StoredEnrollment",
+    "ApprovalRedemption",
     "ApprovalResult",
     "McpToolDecision",
     "McpToken",
@@ -191,4 +251,9 @@ __all__ = [
     "LumoAuthApprovalTimeoutError",
     "LumoAuthApprovalNotDeliveredError",
     "LumoAuthBudgetExceededError",
+    "LumoAuthLimitExceededError",
+    "LumoAuthTooManyPendingApprovalsError",
+    # The digest of one exact call, and the redemption of a JIT grant
+    "call_digest",
+    "JitRedemption",
 ]
