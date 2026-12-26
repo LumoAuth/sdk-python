@@ -1,16 +1,12 @@
 """MCP tool names against sdk-contract/vectors/tool-names.json."""
 
-import json
-from pathlib import Path
-
 import pytest
+from conftest import load_vector
 
 from lumoauth import LumoAuthValidationError
 from lumoauth.resources.mcp import validate_tool_name
 
-VECTOR = json.loads(
-    (Path(__file__).resolve().parents[2] / "sdk-contract" / "vectors" / "tool-names.json").read_text(encoding="utf-8")
-)
+VECTOR = load_vector("tool-names.json")
 
 
 @pytest.mark.parametrize("case", VECTOR["authorization_cases"], ids=lambda c: c.get("why") or c["tool"][:20] or "empty")
