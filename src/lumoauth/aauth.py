@@ -14,8 +14,24 @@ from urllib.parse import urlencode, urlsplit
 
 import requests
 
+from lumoauth._credentials import checked_secret, require_token
+from lumoauth._http import (
+    MAX_METADATA_BYTES,
+    MAX_REDIRECTS,
+    MAX_RESPONSE_BYTES,
+    OWN_CREDENTIAL,
+    _redirect_location,
+    _redirect_target,
+    read_body,
+    same_origin,
+)
 from lumoauth._routes import format_path
-from lumoauth.errors import LumoAuthApiError, LumoAuthConfigError, LumoAuthValidationError
+from lumoauth.errors import (
+    LumoAuthApiError,
+    LumoAuthConfigError,
+    LumoAuthNetworkError,
+    LumoAuthValidationError,
+)
 
 logger = logging.getLogger("lumoauth.aauth")
 
@@ -231,6 +247,7 @@ class AAuthClient:
                 ``Signature``. The agent token endpoint needs no
                 ``Signature-Key``.
         """
+        checked_secret(agent_token, "agent_token", LumoAuthValidationError)
         parsed = urlsplit(url)
         authority = parsed.netloc
         path = parsed.path or "/"
@@ -345,9 +362,7 @@ class AAuthClient:
         body_bytes = json.dumps(body_dict).encode()
         # agent_token rides in Agent-Auth; sign_request also emits Content-Type.
         headers = self._traced(self.sign_request("POST", url, body=body_bytes, agent_token=agent_token))
-        # The signature covers this address, so a redirect cannot be followed.
-        resp = requests.post(url, headers=headers, data=body_bytes, timeout=timeout,
-                             verify=self._verify_tls, allow_redirects=False)
+        resp = self._post(url, headers, body_bytes, timeout)
 
         if resp.status_code == 200:
             data = resp.json()
@@ -419,9 +434,7 @@ class AAuthClient:
         url = self._token_url()
         body_bytes = json.dumps(body_dict).encode()
         headers = self._traced(self.sign_request("POST", url, body=body_bytes, agent_token=agent_token))
-        # The signature covers this address, so a redirect cannot be followed.
-        resp = requests.post(url, headers=headers, data=body_bytes, timeout=timeout,
-                             verify=self._verify_tls, allow_redirects=False)
+        resp = self._post(url, headers, body_bytes, timeout)
 
         if resp.status_code != 200:
             raise LumoAuthApiError(
@@ -476,9 +489,7 @@ class AAuthClient:
         url = self._token_url()
         body_bytes = json.dumps(body_dict).encode()
         headers = self._traced(self.sign_request("POST", url, body=body_bytes, agent_token=agent_token))
-        # The signature covers this address, so a redirect cannot be followed.
-        resp = requests.post(url, headers=headers, data=body_bytes, timeout=timeout,
-                             verify=self._verify_tls, allow_redirects=False)
+        resp = self._post(url, headers, body_bytes, timeout)
 
         if resp.status_code != 200:
             raise LumoAuthApiError(
@@ -520,6 +531,7 @@ class AAuthClient:
         A redirect is not followed, because the signature covers ``url``.
         The redirect answer is returned as it is.
         """
+        require_token(auth_token, "auth_token")
         body_bytes = json.dumps(data).encode() if data else b""
         authorization = f"Bearer {auth_token}"
         sig_headers = self.sign_request(method, url, body=body_bytes, authorization=authorization)
@@ -528,10 +540,41 @@ class AAuthClient:
 
         # The signature covers this address: a second request to the address
         # of a redirect would carry a signature that no server accepts.
-        return requests.request(
+        started = time.monotonic()
+        resp = requests.request(
             method, url, headers=headers, data=body_bytes, timeout=timeout,
-            verify=self._verify_tls, allow_redirects=False,
+            verify=self._verify_tls, allow_redirects=False, auth=OWN_CREDENTIAL, stream=True,
         )
+        read_body(resp, MAX_RESPONSE_BYTES, timeout, started)
+        return resp
+
+    def _post(self, url: str, headers: dict[str, str], body: bytes, timeout: float) -> requests.Response:
+        """Send a signed request to the agent token endpoint."""
+        started = time.monotonic()
+        # The signature covers this address, so a redirect cannot be followed.
+        resp = requests.post(url, headers=headers, data=body, timeout=timeout,
+                             verify=self._verify_tls, allow_redirects=False,
+                             auth=OWN_CREDENTIAL, stream=True)
+        read_body(resp, MAX_RESPONSE_BYTES, timeout, started)
+        return resp
+
+    def _get_document(self, url: str, timeout: float, headers: dict[str, str] | None = None) -> Any:
+        """Read a public metadata document. The request holds no credential."""
+        target, send = url, dict(headers or {})
+        for _ in range(MAX_REDIRECTS + 1):
+            started = time.monotonic()
+            resp = requests.get(target, timeout=timeout, headers=send, verify=self._verify_tls,
+                                allow_redirects=False, auth=OWN_CREDENTIAL, stream=True)
+            read_body(resp, MAX_METADATA_BYTES, timeout, started)
+            location = _redirect_location(resp)
+            following = _redirect_target(target, location) if location else None
+            if following is None:
+                resp.raise_for_status()
+                return resp.json()
+            if not same_origin(following, target):
+                send = {}  # the trace header is for LumoAuth
+            target = following
+        raise LumoAuthNetworkError(f"The metadata request was redirected more than {MAX_REDIRECTS} times.")
 
     def _traced(self, headers: dict[str, str]) -> dict[str, str]:
         """Add the W3C ``traceparent`` header to a request to LumoAuth.
@@ -565,12 +608,7 @@ class AAuthClient:
         _, path = format_path(
             "aauth.issuerMetadata", custom_domain=self.custom_domain is not None, org_id=self.org_id
         )
-        resp = requests.get(
-            f"{self.base_url}{path}", timeout=timeout, headers=self._traced({}),
-            verify=self._verify_tls,
-        )
-        resp.raise_for_status()
-        return resp.json()
+        return self._get_document(f"{self.base_url}{path}", timeout, self._traced({}))
 
     def get_issuer(self, *, timeout: int = 10) -> str:
         """The AAuth issuer of the organization.
@@ -616,7 +654,4 @@ class AAuthClient:
         """Fetch ``/.well-known/aauth-resource`` from a resource server."""
         # Strip trailing slash so we don't double up
         base = resource_url.rstrip("/")
-        resp = requests.get(f"{base}/.well-known/aauth-resource", timeout=timeout,
-                            verify=self._verify_tls)
-        resp.raise_for_status()
-        return resp.json()
+        return self._get_document(f"{base}/.well-known/aauth-resource", timeout)

@@ -262,7 +262,8 @@ def _tool_info(guard: Any, tool: Any, label: Any) -> Any:
         annotations = _annotations(getattr(tool, "mcp_annotations", None))
     if label is None and name != tool.name:
         label = guard.describe_tool(tool.name).label  # a label that the Guard holds for the name the model sees
-    return guard.describe_tool(name, tool.description or "", annotations=annotations, label=label, server=server)
+    return guard.describe_tool(name, tool.description or "", annotations=annotations, label=label, server=server,
+                               parameters=getattr(tool, "params_json_schema", None))
 
 
 def _annotations(value: Any) -> Dict[str, Any]:
@@ -389,22 +390,25 @@ def wrap(
         if not interrupts:
             return await guard.acheck(
                 info, arguments, **_options(_session_of(state, session, context, run, True), run, call_id))
-        paused = None
+        paused, answer = None, None
         if call_id:
             with state.lock:
                 paused = state.paused.pop(call_id, None)
-                answer = state.answers.pop(call_id, True)
+                answer = state.answers.pop(call_id, None)
                 if paused is not None and run is not None and session is None:
                     state.sessions.setdefault(run, paused.session)
-        else:
-            answer = True
         options = _options(_session_of(state, session, context, run, False), run, call_id)
+        if paused is not None or answer is not None:
+            # The SDK runs this call, so it holds an approval for the call id. The Guard takes it only for
+            # the call that a person was shown: the same digest. It is read also when the call needs no
+            # approval any more.
+            return await _in_thread(guard.resolve, True if answer is None else answer, info, arguments,
+                                    returned=True, **options)
         try:
             return await _in_thread(guard.begin, info, arguments, **options)
         except ApprovalPending:
-            # The SDK runs this call, so it holds an approval for the call id. The Guard
-            # takes it only for the call that a person was shown: the same digest.
-            return await _in_thread(guard.resolve, answer, info, arguments, **options)
+            # Nobody was shown this call: an approval that the SDK holds for its id releases nothing.
+            return await _in_thread(guard.resolve, True, info, arguments, **options)
 
     async def on_invoke_tool(context: Any, input_json: str) -> Any:
         call_id = getattr(context, "tool_call_id", None)
@@ -422,7 +426,8 @@ def wrap(
         except GuardError as error:
             return refusal(error)
         try:
-            result = await original.on_invoke_tool(_invoke_context(original, context), _dump(ticket.arguments))
+            with guard.inside(ticket):
+                result = await original.on_invoke_tool(_invoke_context(original, context), _dump(ticket.arguments))
         except BaseException as exc:
             if not going_on:
                 guard.finish(ticket, outcome="failed", error_code=exc.__class__.__name__[:64])
@@ -606,6 +611,7 @@ def guard_mcp_server(guard: Any, server: Any, *, labels: Optional[Mapping[str, A
             tool_name, getattr(definition, "description", None) or "",
             annotations=_annotations(getattr(definition, "annotations", None)),
             label=(labels or {}).get(tool_name), server=str(server.name),
+            parameters=getattr(definition, "inputSchema", None),
         )
 
     async def list_tools(*args: Any, **kwargs: Any) -> Any:

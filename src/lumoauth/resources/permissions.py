@@ -171,6 +171,11 @@ class PermissionsResource:
             body["context"] = dict(context)
         if user_id is not None and agent_id is not None:
             raise LumoAuthValidationError("Pass user_id or agent_id, not both.")
+        for name, value in (("user_id", user_id), ("agent_id", agent_id)):
+            if value is not None and not str(value).strip():
+                raise LumoAuthValidationError(
+                    f"{name} is empty. Leave it out to ask about the caller itself."
+                )
         # The server reads the checked principal from `subject` only; a
         # top-level `user_id` is ignored and would silently answer for the
         # caller instead.

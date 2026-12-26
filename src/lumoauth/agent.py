@@ -13,9 +13,10 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, 
 import requests
 
 from lumoauth import enrollment as _enrollment
+from lumoauth._credentials import checked_client_secret
 from lumoauth._decisions import is_allowed_answer
 from lumoauth._env import env, env_flag
-from lumoauth._http import refuse_api_key_agent, same_origin
+from lumoauth._http import refuse_api_key_agent, check_destination, same_origin
 from lumoauth.capabilities import any_capability_covers
 from lumoauth.client import LumoAuth
 from lumoauth.enrollment import EnrollmentCode, EnrollmentPending, StoredEnrollment
@@ -66,8 +67,8 @@ _NO_TOKEN_FOR_API_KEY = (
 
 
 def _checked_api_key(value: Any) -> str:
-    """An agent API key, or an empty string. The error text never holds the value."""
-    if value is None or value == "":
+    """An agent API key, or an empty string for ``None``. The error text never holds the value."""
+    if value is None:
         return ""
     # sdk-contract/vectors/agent-api-key.json: ^agk_[\x21-\x7e]+$
     if not isinstance(value, str) or _API_KEY.fullmatch(value) is None:
@@ -282,7 +283,9 @@ class LumoAuthAgent:
         # the credential names of the environment are then not read.
         own = (lambda name: None) if _ENROLLED_ONLY.get() else env
         self.client_id: str = client_id or own("LUMOAUTH_AGENT_CLIENT_ID") or ""
-        self.client_secret: str = client_secret or own("LUMOAUTH_AGENT_CLIENT_SECRET") or ""
+        self.client_secret: str = (
+            checked_client_secret(client_secret or own("LUMOAUTH_AGENT_CLIENT_SECRET")) or ""
+        )
         self.client_assertion_signer: "ClientAssertionSigner | None" = _coerce_assertion_signer(
             private_key if private_key is not None else own("LUMOAUTH_AGENT_PRIVATE_KEY"),
             key_id or own("LUMOAUTH_AGENT_KEY_ID"),
@@ -1395,14 +1398,16 @@ class LumoAuthAgent:
         json: dict[str, Any] | None = None,
         params: dict[str, Any] | None = None,
         timeout: int = 30,
+        allowed_origins: Sequence[str] | None = None,
     ) -> requests.Response:
         """Make an authenticated API request.
 
-        Automatically ensures a valid token before sending.
+        Automatically ensures a valid token before sending. The token goes to
+        LumoAuth only, unless you list another origin in ``allowed_origins``.
 
         Args:
             method: HTTP verb (``GET``, ``POST``, ``PUT``, ``DELETE``, …).
-            endpoint: Full URL **or** a path (which is appended to ``base_url``).
+            endpoint: A path (which is appended to ``base_url``) **or** a full URL.
                 On a custom domain give the path without the
                 ``/orgs/{org_id}`` segment. A path that carries the segment
                 of the agent's own organization still works when ``org_id``
@@ -1411,9 +1416,21 @@ class LumoAuthAgent:
             json: Alias for ``data`` (kept for keyword compatibility).
             params: Query-string parameters.
             timeout: Request timeout in seconds.
+            allowed_origins: Other origins that may get the agent's token,
+                such as ``["https://api.acme.com"]``: exact, with ``https``,
+                or ``http`` on this machine. A redirect of such an API is
+                not followed: the redirect answer is returned.
+                Never build this list from the URL of the call. An agent
+                with an API key sends the key to LumoAuth only, whatever
+                the list holds.
 
         Returns:
             The :class:`requests.Response` object.
+
+        Raises:
+            LumoAuthConfigError: The URL has another origin. Nothing is sent.
+            LumoAuthValidationError: ``allowed_origins`` holds a value that
+                is not an origin.
         """
         if self._api_key and not _to_lumoauth(endpoint, self.base_url):
             # An access token expires within the hour. An API key does not,
@@ -1422,6 +1439,7 @@ class LumoAuthAgent:
                 "An API-key agent sends its key only to LumoAuth. To call another API, get a token for it: "
                 "require_user_authorization(), a JIT token or get_connection_token()."
             )
+        check_destination(endpoint, self.base_url, allowed_origins)
         self.ensure_authenticated()
 
         body = json if json is not None else data
@@ -1431,6 +1449,7 @@ class LumoAuthAgent:
             json=body,
             params=params,
             timeout=timeout,
+            allowed_origins=allowed_origins,
             raw=True,
         )
 

@@ -8,8 +8,11 @@ Built and tested against ``google-adk`` 2.17.1. The tests also pass on 1.16.0,
     ``LongRunningFunctionTool``, an ``AgentTool``, an ``McpTool`` or a tool
     class of your own). It returns a tool of the same class with the same
     name, description and declaration. The Guard checks every call in
-    ``run_async``, the one method that ADK calls to run a tool, after the
-    ``before_tool_callback`` hooks. The tool then runs with the Guard's
+    ``run_async``, the method that ADK calls to run a tool, after the
+    ``before_tool_callback`` hooks. ADK releases before 2.10 run a streaming
+    tool of ``run_live`` through another method, which is checked too. There
+    a call that needs a person asks through the Guard's own channels, also
+    with ``interrupts=True``. The tool then runs with the Guard's
     frozen copy of the arguments::
 
         from google.adk.tools import FunctionTool
@@ -84,10 +87,11 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import copy
+import inspect
 import threading
 import weakref
 from collections import OrderedDict
-from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
+from typing import Any, AsyncGenerator, Callable, Dict, List, Mapping, Optional, Tuple
 
 from ..errors import ApprovalPending, GuardError
 from ..runtime import INTERRUPT_TYPE
@@ -235,9 +239,9 @@ class _Policy:
                 if label is None:
                     label = guard.describe_tool(name).label
             info = guard.describe_tool(mcp_name, description, annotations=_annotations(getattr(mcp, "annotations", None)),
-                                       label=label, server=self.server or _UNKNOWN_SERVER)
+                                       label=label, server=self.server or _UNKNOWN_SERVER, parameters=_parameters(tool))
         else:
-            info = guard.describe_tool(name, description, label=label, server=self.server)
+            info = guard.describe_tool(name, description, label=label, server=self.server, parameters=_parameters(tool))
         self._infos[name] = info
         return info
 
@@ -255,8 +259,12 @@ class _Policy:
             session = _session_key(tool_context)
         return session, _state(self.guard).run_for(self.guard, invocation), invocation
 
-    async def decide(self, tool: Any, arguments: Any, tool_context: Any) -> Tuple[Any, Optional[str], Optional[str]]:
-        """The ticket of a call that ADK is about to run, with its session and run. Raises GuardError or _Pause."""
+    async def decide(self, tool: Any, arguments: Any, tool_context: Any,
+                     can_pause: bool = True) -> Tuple[Any, Optional[str], Optional[str]]:
+        """The ticket of a call that ADK is about to run, with its session and run. Raises GuardError or _Pause.
+
+        ``can_pause=False`` states that ADK has no confirmation step for this way of running a tool.
+        """
         guard = self.guard
         info = self.info(tool)
         call_id = _text(_read(tool_context, "function_call_id"))
@@ -273,7 +281,7 @@ class _Policy:
                 values["call_id"] = call_id
             return values
 
-        if not self.interrupts or not call_id or _OUTER.get() is not None:
+        if not self.interrupts or not can_pause or not call_id or _OUTER.get() is not None:
             # Inside another guarded tool call (the agent behind an AgentTool) ADK runs a session of
             # its own, and a confirmation request of that session reaches nobody.
             return await guard.acheck(info, arguments, **options()), session, run
@@ -313,10 +321,9 @@ class _Policy:
                 if confirmed and payload.get("approved", True) is True else runtime.deny(payload)
         else:
             answer = confirmed
-        try:
-            return await _in_thread(guard.begin, info, arguments, **options()), session, run
-        except ApprovalPending:
-            return await _in_thread(guard.resolve, answer, info, arguments, **options()), session, run
+        # The answer is read before anything else: a refusal stays a refusal when the agent got the
+        # capability meanwhile.
+        return await _in_thread(guard.resolve, answer, info, arguments, returned=True, **options()), session, run
 
 
 def _read(obj: Any, name: str) -> Any:
@@ -348,6 +355,15 @@ def _mcp_definition(tool: Any) -> Any:
         return None
     definition = _read(tool, "raw_mcp_tool")
     return definition if definition is not None else getattr(tool, "_mcp_tool", None)
+
+
+def _parameters(tool: Any) -> Any:
+    """The schema of the arguments that the tool declares to the model, or None."""
+    try:
+        declaration = tool._get_declaration()
+        return getattr(declaration, "parameters_json_schema", None) or getattr(declaration, "parameters", None)
+    except Exception:  # only the order of the approval text depends on it
+        return None
 
 
 def _annotations(value: Any) -> Dict[str, Any]:
@@ -402,17 +418,26 @@ async def _run_tool(tool: Any, run_original: Callable[..., Any], args: Any, tool
         if policy.on_block == "raise":
             raise
         return {"error": error.for_model()}
+    return await _run_decided(guard, ticket, (session, run), tool, run_original, tool_context)
+
+
+async def _run_decided(guard: Any, ticket: Any, outer: Tuple[Optional[str], Optional[str]], tool: Any,
+                       run_original: Callable[..., Any], tool_context: Any) -> Any:
+    """Run the tool with the frozen arguments of the ticket, and record how the call ended."""
     call_id = _text(_read(tool_context, "function_call_id"))
     waited_before = _asked_to_wait(tool_context, call_id)
-    token = _OUTER.set((session, run))
+    token = _OUTER.set(outer)
     try:
         # A copy of the frozen arguments: the tool may change what it gets, the ticket stays as decided.
-        result = await run_original(tool, args=copy.deepcopy(ticket.arguments), tool_context=tool_context)
+        with guard.inside(ticket):
+            result = await run_original(tool, args=copy.deepcopy(ticket.arguments), tool_context=tool_context)
     except BaseException as exc:
         guard.finish(ticket, outcome="failed", error_code=exc.__class__.__name__[:64])
         raise
     finally:
         _OUTER.reset(token)
+    if inspect.isasyncgen(result):
+        return _streamed(guard, ticket, outer, result)  # a streaming tool of a live run: it runs when ADK reads it
     if not waited_before and _asked_to_wait(tool_context, call_id):
         guard.release(ticket)  # the tool's own confirmation or sign-in step stopped the call
     elif _reports_error(result):
@@ -422,13 +447,65 @@ async def _run_tool(tool: Any, run_original: Callable[..., Any], args: Any, tool
     return result
 
 
+async def _streamed(guard: Any, ticket: Any, outer: Tuple[Optional[str], Optional[str]],
+                    items: Any) -> AsyncGenerator[Any, None]:
+    """The results of a streaming tool that may run. The call is over when the stream is over.
+
+    The tool runs piece by piece in the task that reads it, so the outer call is named for each piece.
+    """
+    outcome: Dict[str, Any] = {}
+    try:
+        while True:
+            token = _OUTER.set(outer)
+            try:
+                with guard.inside(ticket):
+                    item = await items.__anext__()
+            except StopAsyncIteration:
+                return
+            finally:
+                _OUTER.reset(token)
+            yield item
+    except (GeneratorExit, asyncio.CancelledError):
+        raise  # the reader has enough, or the model stopped the stream
+    except BaseException as exc:
+        outcome = {"outcome": "failed", "error_code": exc.__class__.__name__[:64]}
+        raise
+    finally:
+        guard.finish(ticket, **outcome)
+        await items.aclose()
+
+
+async def _run_live(tool: Any, call_original: Callable[..., Any], args: Any, tool_context: Any,
+                    options: Dict[str, Any]) -> AsyncGenerator[Any, None]:
+    """``_call_live`` of a wrapped tool: the way in which older ADK releases run a streaming tool in ``run_live``."""
+    policy: _Policy = getattr(tool, _POLICY)
+    try:
+        ticket, session, run = await policy.decide(tool, {} if args is None else args, tool_context, can_pause=False)
+    except GuardError as error:
+        if policy.on_block == "raise":
+            raise
+        yield {"error": error.for_model()}
+        return
+    items = call_original(tool, args=copy.deepcopy(ticket.arguments), tool_context=tool_context, **options)
+    async for item in _streamed(policy.guard, ticket, (session, run), items):
+        yield item
+
+
 def _tool_methods(base: type) -> Dict[str, Any]:
     run_original = base.run_async  # type: ignore[attr-defined]
 
     async def run_async(self: Any, *, args: Dict[str, Any], tool_context: Any) -> Any:
         return await _run_tool(self, run_original, args, tool_context)
 
-    return {"run_async": run_async}
+    methods: Dict[str, Any] = {"run_async": run_async}
+    live_original = getattr(base, "_call_live", None)
+    if live_original is not None:  # ADK before 2.10
+        async def _call_live(self: Any, *, args: Dict[str, Any], tool_context: Any, **options: Any) -> Any:
+            async for item in _run_live(self, live_original, args, tool_context, options):
+                yield item
+
+        methods["_call_live"] = _call_live
+    return methods
 
 
 def _toolset_methods(base: type) -> Dict[str, Any]:

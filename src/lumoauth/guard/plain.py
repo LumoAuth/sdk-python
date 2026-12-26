@@ -64,7 +64,13 @@ def call_with(function: Callable[..., Any], signature: inspect.Signature, argume
 def tool_info(guard: Any, function: Callable[..., Any], name: Optional[str], description: Optional[str],
               label: Any, server: Optional[str] = None) -> ToolInfo:
     doc = description if description is not None else (inspect.getdoc(function) or "")
-    return guard.describe_tool(name or getattr(function, "__name__", "tool"), doc, label=label, server=server)
+    try:
+        named = [p.name for p in inspect.signature(function).parameters.values()
+                 if p.kind is not inspect.Parameter.VAR_KEYWORD]
+    except (TypeError, ValueError):
+        named = []
+    return guard.describe_tool(name or getattr(function, "__name__", "tool"), doc, label=label, server=server,
+                               parameters={"properties": dict.fromkeys(named)})
 
 
 def wrap(
@@ -111,7 +117,8 @@ def wrap(
                     return error.for_model()
                 raise
             try:
-                result = await call_with(function, signature, ticket.arguments)
+                with guard.inside(ticket):
+                    result = await call_with(function, signature, ticket.arguments)
             except BaseException as exc:
                 guard.finish(ticket, outcome="failed", error_code=exc.__class__.__name__[:64])
                 raise
@@ -130,7 +137,8 @@ def wrap(
                 return error.for_model()
             raise
         try:
-            result = call_with(function, signature, ticket.arguments)
+            with guard.inside(ticket):
+                result = call_with(function, signature, ticket.arguments)
         except BaseException as exc:
             guard.finish(ticket, outcome="failed", error_code=exc.__class__.__name__[:64])
             raise

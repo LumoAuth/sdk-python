@@ -432,7 +432,8 @@ def _describe(policy: _Policy, tool: Any, called: Optional[str] = None, label: A
     if label is None and written:
         # ``Guard(labels=...)`` may name the tool as the developer wrote it ("Send Email").
         label = guard.describe_tool(written).label
-    return guard.describe_tool(name, description, label=label, server=server)
+    return guard.describe_tool(name, description, label=label, server=server,
+                               parameters=getattr(tool, "args_schema", None))
 
 
 # ── Refusals ────────────────────────────────────────────────────────────────
@@ -466,7 +467,7 @@ def _error_code(result: Any) -> Optional[str]:
 class _Entry:
     """One tool call that the Guard's ``before_tool_call`` hook decided."""
 
-    __slots__ = ("guard", "name", "real", "ticket", "refusal", "covered", "error")
+    __slots__ = ("guard", "name", "real", "ticket", "refusal", "covered", "error", "outer")
 
     def __init__(self, guard: Any, name: str, real: Any, ticket: Any, refusal: Optional[str]) -> None:
         self.guard = guard
@@ -479,6 +480,8 @@ class _Entry:
         self.covered = False
         #: The class name of the exception that such a tool raised.
         self.error: Optional[str] = None
+        #: The Guard's mark that the tool of this call runs, until the ``after_tool_call`` hook.
+        self.outer: Any = None
 
 
 _ACTIVE: "contextvars.ContextVar[Optional[_Entry]]" = contextvars.ContextVar("lumoauth_guard_crewai", default=None)
@@ -562,7 +565,8 @@ def _sync_call(state: _State, signature: inspect.Signature, function: Callable[.
     except GuardError as error:
         return _refusal(error)
     try:
-        result = call_with(function, signature, ticket.arguments if typed is None else typed)
+        with guard.inside(ticket):
+            result = call_with(function, signature, ticket.arguments if typed is None else typed)
     except BaseException as exc:
         guard.finish(ticket, outcome="failed", error_code=exc.__class__.__name__[:64])
         raise
@@ -574,7 +578,8 @@ def _sync_call(state: _State, signature: inspect.Signature, function: Callable[.
 
 async def _finish_later(guard: Any, ticket: Any, awaitable: Any) -> Any:
     try:
-        result = await awaitable
+        with guard.inside(ticket):
+            result = await awaitable
     except BaseException as exc:
         guard.finish(ticket, outcome="failed", error_code=exc.__class__.__name__[:64])
         raise
@@ -822,6 +827,7 @@ class GuardHooks:
         entry = _Entry(guard, info.name, real, ticket, None)
         self._keep(real, entry)
         _ACTIVE.set(entry)
+        entry.outer = guard._enter(ticket)
         # Hooks that run after this one get a copy: what they change does not reach the tool.
         context.tool_input = decoy
         return None
@@ -834,6 +840,8 @@ class GuardHooks:
                 return None
             if _ACTIVE.get() is entry:
                 _ACTIVE.set(None)
+            if entry.outer is not None:
+                entry.outer.over = True
             entry.covered = True  # the decision is spent, whoever still holds it
             if entry.refusal is not None:
                 return entry.refusal

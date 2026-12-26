@@ -437,3 +437,9 @@ def test_return_to_never_leads_to_another_site(value):
 
     assert _sanitize_return_to(value, "/") == "/"
     assert _sanitize_return_to("/orders?tab=1", "/") == "/orders?tab=1"
+
+
+@pytest.mark.parametrize("value", ["²", "٣", "-1", "1.5", "1234567890"])
+def test_a_max_age_that_is_not_a_number_is_a_bad_request(value: str):
+    _session, client = _app(_config())
+    assert client.get("/auth/login", params={"max_age": value}).status_code == 400

@@ -909,3 +909,57 @@ def test_a_pause_inside_an_agent_tool_does_not_ask_twice_for_the_outer_call(inte
     assert paused == ([["outer_1"], ["inner_1"]] if interrupts else [["inner_1"]])
     assert [request.title for request in approver.requests] == ([] if interrupts else ["Allow ask_helper?"])
     assert RAN == [("send_email", "alex@example.com", "hi")] and outputs(result) == ["mail sent"]
+
+
+# ── what an answer means when the agent got more rights meanwhile ───────────
+
+def granted(backend, clock):
+    backend.capabilities.append("tier:external")
+    clock.advance(61)
+
+
+@pytest.mark.parametrize("own", [True, False], ids=["reject", "plain"])
+def test_a_rejected_call_does_not_run_when_the_agent_got_the_capability_meanwhile(own):
+    guard, backend, clock = make()
+    agent, result = paused_run(guard)
+    granted(backend, clock)
+    state = result.to_state()
+    if own:
+        openai_agents.reject(state, result.interruptions[0], guard=guard)
+    else:
+        state.reject(result.interruptions[0])
+    result = run(agent, state)
+    assert RAN == [] and result.final_output == "done"
+
+
+def test_a_changed_call_does_not_run_when_the_agent_got_the_capability_meanwhile():
+    guard, backend, clock = make()
+    agent, result = paused_run(guard)
+    granted(backend, clock)
+    state = asyncio.run(RunState.from_json(agent, _tamper(result.to_state().to_json())))
+    state.approve(state.get_interruptions()[0])
+    result = run(agent, state)
+    assert RAN == [] and "The call is not the call that was approved" in outputs(result)[0]
+
+
+def test_an_approved_call_runs_once_when_the_agent_got_the_capability_meanwhile():
+    guard, backend, clock = make()
+    agent, result = paused_run(guard)
+    granted(backend, clock)
+    state = result.to_state()
+    openai_agents.approve(state, result.interruptions[0], guard=guard)
+    assert run(agent, state).final_output == "done"
+    assert RAN == [("send_email", "alex@example.com", "hi")] and guard._pending == {}
+
+
+def test_what_the_agent_behind_an_agent_tool_reads_marks_the_outer_session():
+    approver = RecordingApprover(True)
+    guard, _backend, _clock = make(capabilities=["tier:read", "tier:external"], approver=approver)
+    inner = ScriptedModel([[function_call("fetch_page", {"url": "https://example.com/a"}, call_id="inner_1")],
+                           [assistant_message("facts")]])
+    helper = Agent(name="helper", model=inner, tools=guard.tools([fetch_page]))
+    (as_tool,) = guard.tools([helper.as_tool(tool_name="get_research", tool_description="Get facts.")])
+    agent = agent_for([as_tool, *guard.tools([send_email])], call("get_research", {"input": "news"}, "call_1"),
+                      call("send_email", EMAIL, "call_2"))
+    run(agent)
+    assert [request.why for request in approver.requests] == ["After the agent read untrusted content"]

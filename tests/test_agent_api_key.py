@@ -164,10 +164,10 @@ def test_api_request_to_lumoauth_carries_the_key(fake_session):
         assert url == f"{API}/agents/me" and kwargs["headers"]["Authorization"] == f"Bearer {KEY}"
 
 
-def test_an_agent_with_a_token_still_calls_other_hosts(fake_session):
+def test_an_agent_with_a_token_calls_a_host_that_the_caller_lists(fake_session):
     agent = LumoAuthAgent(base_url=BASE, org_id=ORG, client_id="agt_1", client_secret="s")
     fake_session.queue(FakeResponse(200, {"access_token": "at-1", "expires_in": 3600}), FakeResponse(200, {}))
-    agent.api_request("GET", "https://api.acme.com/documents/123")
+    agent.api_request("GET", "https://api.acme.com/documents/123", allowed_origins=["https://api.acme.com"])
     assert fake_session.last[1] == "https://api.acme.com/documents/123"
 
 
@@ -351,7 +351,12 @@ def test_the_same_origin_with_its_default_port_is_lumoauth(fake_session):
 def test_a_request_without_a_key_to_another_origin_is_not_affected(fake_session):
     agent = LumoAuthAgent(base_url=BASE, org_id=ORG, client_id="agt_1", client_secret="s")
     fake_session.queue(FakeResponse(200, {"access_token": "at-1", "expires_in": 3600}), FakeResponse(200, {}))
-    agent.api_request("POST", "https://api.acme.com/search", data={"query": "agk_ is only a word here"})
+    agent.api_request(
+        "POST",
+        "https://api.acme.com/search",
+        data={"query": "agk_ is only a word here"},
+        allowed_origins=["https://api.acme.com"],
+    )
     assert fake_session.last[1] == "https://api.acme.com/search"
 
 

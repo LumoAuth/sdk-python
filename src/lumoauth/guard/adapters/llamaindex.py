@@ -347,7 +347,16 @@ async def _kept_number(ctx: Any, key: str) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
 
 
-async def _keep_number(ctx: Any, key: str, value: int) -> None:
+async def _kept_request(ctx: Any, key: str, asked: str) -> Optional[Dict[str, Any]]:
+    """The approval request that a person was shown for this call in an earlier pass, or None."""
+    try:
+        value = await ctx.store.get(key, None)
+    except Exception:
+        return None
+    return dict(value) if isinstance(value, Mapping) and value.get("id") == asked else None
+
+
+async def _keep(ctx: Any, key: str, value: Any) -> None:
     try:
         await ctx.store.set(key, value)
     except Exception:  # a state of the application's own type: the next pass finds the used answer and is refused
@@ -504,10 +513,19 @@ class _Policy:
             # LlamaIndex runs this step again when the answer arrives. Is it there?
             answer = await ctx.wait_for_event(HumanResponseEvent, **wait)
         except waiting_for_event:
+            shown_key = f"{used_key}_shown"
             try:
-                return await _in_thread(guard.begin, info, arguments, **options), session, run, None
+                ticket = await _in_thread(guard.begin, info, arguments, **options)
+                request = await _kept_request(ctx, shown_key, asked)
+                if request is None:
+                    return ticket, session, run, None
+                # A stored context was loaded: a person was shown this call and did not answer yet. The
+                # call waits for that answer, also when the agent got the capability meanwhile.
+                guard.release(ticket)
             except ApprovalPending as waiting:
                 request = waiting.pending.as_interrupt()
+                await _keep(ctx, shown_key, request)
+            if request is not None:
                 # Ends this pass of the step: the runtime writes the event to the stream once and waits.
                 answer = await ctx.wait_for_event(HumanResponseEvent, waiter_event=InputRequiredEvent(
                     prefix=f"{request['title']}\n{request['description']}",
@@ -576,7 +594,8 @@ def _run_sync(tool: Any, target: Callable[..., Any], args: Tuple[Any, ...], kwar
         return _refused(tool, call, error)
     token = _OUTER.set((session, run))
     try:
-        output = call.run(target, ticket.arguments)
+        with guard.inside(ticket):
+            output = call.run(target, ticket.arguments)
     except BaseException as exc:
         _failed(guard, ticket, exc)
         raise
@@ -600,12 +619,13 @@ async def _run_async(tool: Any, target: Callable[..., Any], args: Tuple[Any, ...
         return _refused(tool, call, error)
     token = _OUTER.set((session, run))
     try:
-        output = await call.run(target, ticket.arguments)
+        with guard.inside(ticket):
+            output = await call.run(target, ticket.arguments)
     except BaseException as exc:
         _failed(guard, ticket, exc)
         if answer is not None and _is_wait(exc):
             # The answer is used and the call did not run. The next pass asks under a new name.
-            await _keep_number(answer[0], answer[1], answer[2] + 1)
+            await _keep(answer[0], answer[1], answer[2] + 1)
         raise
     finally:
         _OUTER.reset(token)
@@ -780,7 +800,12 @@ def wrap(
     if server is None and _is_mcp(obj):
         server = _UNKNOWN_SERVER
     description = getattr(obj.metadata, "description", None)
-    info = guard.describe_tool(name, description if isinstance(description, str) else "", label=label, server=server)
+    try:
+        parameters = obj.metadata.get_parameters_dict()
+    except Exception:  # only the order of the approval text depends on it
+        parameters = None
+    info = guard.describe_tool(name, description if isinstance(description, str) else "", label=label, server=server,
+                               parameters=parameters)
     wrapped = copy.copy(obj)
     try:
         wrapped.__dict__.pop(_FUNCTIONS, None)

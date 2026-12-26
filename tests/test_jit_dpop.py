@@ -63,7 +63,7 @@ def test_jit_calls_carry_a_proof(agent, fake_session):
 
     # The first try of an escalation is the same token; a JIT token is a bearer token.
     fake_session.queue(FakeResponse(403, {}))
-    jit.call_with_escalation("GET", "https://storage.example.com/f")
+    jit.call_with_escalation("GET", "https://storage.example.com/f", allowed_origins=["https://storage.example.com"])
     assert_presented(fake_session.last, delegated)
     jit.call("jit-token", "GET", "https://storage.example.com/f")
     sent = dict(fake_session.last[2]["headers"])

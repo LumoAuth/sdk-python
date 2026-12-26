@@ -32,11 +32,21 @@ def vectors(name: str) -> dict:
     return json.loads((VECTORS / f"{name}.json").read_text(encoding="utf-8"))
 
 
-def vector_env() -> Env:
+def vector_env(os_name: str = "posix") -> Env:
     data = vectors("environment")
+    windows = os_name == "windows"
+    if windows:
+        data = data["windows"]
     sdk = data["sdk"]
     return Env(home=data["home"], lumoauth_home=sdk["lumoauthHome"], cwd=sdk["cwd"],
-               package_dirs=tuple(sdk["packageDirs"]), resolve_symlinks=False)
+               package_dirs=tuple(sdk["packageDirs"]), resolve_symlinks=False,
+               windows=windows, case_insensitive=windows)
+
+
+def arguments_of(case: dict) -> dict:
+    """The arguments of a case; ``fill`` states a list that would be long in the file."""
+    fill = case.get("fill")
+    return case["args"] if fill is None else {fill["argument"]: [fill["value"]] * fill["count"], **case["args"]}
 
 
 def tool_of(case: dict) -> ToolInfo:
@@ -51,7 +61,7 @@ _CLASSIFY = [c for c in vectors("classify")["cases"] if c["host"] == "sdk"]
 
 @pytest.mark.parametrize("case", _CLASSIFY, ids=lambda c: f"{c['tool']}-{c.get('server', '')}-{len(json.dumps(c))}")
 def test_classify(case):
-    got = classify(tool_of(case), case["args"], vector_env()).as_dict()
+    got = classify(tool_of(case), arguments_of(case), vector_env(case.get("os", "posix"))).as_dict()
     for key, value in {**_DEFAULTS, **case["expected"]}.items():
         assert got[key] == value, (key, got)
     assert got["tool"] == case["tool"]
@@ -66,9 +76,9 @@ _HARD = [c for c in vectors("hard-rules")["cases"] if c["host"] == "sdk"]
 
 @pytest.mark.parametrize("case", _HARD, ids=lambda c: c["id"])
 def test_hard_rules(case):
-    env = vector_env()
-    cls = classify(tool_of(case), case["args"], env)
-    result = hard_rules.evaluate(cls, case["args"], env, tainted=case.get("tainted", False))
+    env, args = vector_env(case.get("os", "posix")), arguments_of(case)
+    cls = classify(tool_of(case), args, env)
+    result = hard_rules.evaluate(cls, args, env, tainted=case.get("tainted", False))
     assert result.rule == case["expected"]["rule"], result
     if case["expected"]["rule"] is not None:
         assert result.cls == case["expected"]["class"], result
@@ -218,7 +228,7 @@ def test_approval_text(case):
     text = approval_text.build(
         tool=c["tool"], capability=c["capability"], risk=c["risk"], why=case["why"], args=case["args"],
         server=c.get("server"), mcp_tool=c.get("mcpTool"), command=c.get("command"),
-        hard_rule=case.get("hardRule") == "approve",
+        declared=case.get("declared", ()), hard_rule=case.get("hardRule") == "approve",
     )
     expected = case["expected"]
     assert text.title == expected["title"]

@@ -88,11 +88,12 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import inspect
+import re
 import threading
 import uuid
 import weakref
 from collections import OrderedDict
-from typing import Any, Callable, Dict, FrozenSet, Mapping, NamedTuple, Optional, Tuple, get_type_hints
+from typing import Any, Callable, Dict, FrozenSet, Generator, Mapping, NamedTuple, Optional, Tuple, get_type_hints
 
 from .._core.budget import REASONS as _REASONS
 from ..errors import ApprovalPending, GuardError, error_for
@@ -115,7 +116,6 @@ _MAX_KEPT = 10000
 
 _NO_PROOF = ("the Guard cannot tell which call the person approved; "
              "resume with lumoauth.guard.approve(<the interrupt value>)")
-_CHANGED = "the arguments changed while the run waited for approval"
 _ONE_PAUSE = ("another call of the same step is waiting for approval, and a step can pause for one call. "
               "Give every tool call a task of its own (create_agent does) to ask about several calls at once")
 _NO_PERSON = "This call needs approval, and no person could be asked"
@@ -251,6 +251,8 @@ class _Shared:
         self.owners: "OrderedDict[Tuple[Optional[str], str], str]" = OrderedDict()
         #: (session, tool call id) -> the run in which the call paused.
         self.paused: "OrderedDict[Tuple[Optional[str], str], str]" = OrderedDict()
+        #: (session, tool call id) of the calls that wait for a person.
+        self.waiting: "OrderedDict[Tuple[Optional[str], str], bool]" = OrderedDict()
         #: the run id of a resume -> the run of the call that it resumed.
         self.aliases: "OrderedDict[str, str]" = OrderedDict()
         #: runs that this adapter named, the newest last.
@@ -287,9 +289,19 @@ class _Shared:
             return owner
 
     def note_pause(self, session: Optional[str], call_id: str, run: Optional[str]) -> None:
-        if run is not None:
-            with self.lock:
+        with self.lock:
+            _keep(self.waiting, (session, call_id), True)
+            if run is not None:
                 _keep(self.paused, (session, call_id), run)
+
+    def waits(self, session: Optional[str], call_id: str) -> bool:
+        """Whether the Guard paused the graph for this call, and no answer for it was read yet."""
+        with self.lock:
+            return (session, call_id) in self.waiting
+
+    def note_answer(self, session: Optional[str], call_id: str) -> None:
+        with self.lock:
+            self.waiting.pop((session, call_id), None)
 
     def start_thread_run(self, guard: Any, session: str) -> None:
         """A new agent run begins in the thread ``session`` (the middleware's ``before_agent``)."""
@@ -372,7 +384,8 @@ def _tool_info(guard: Any, tool: Any, name: str, label: Any, server: Optional[st
         label = guard.describe_tool(listed).label
     description = getattr(tool, "description", "") if tool is not None else ""
     return guard.describe_tool(name, description if isinstance(description, str) else "",
-                               annotations=annotations, label=label, server=server)
+                               annotations=annotations, label=label, server=server,
+                               parameters=getattr(tool, "args_schema", None))
 
 
 class _Policy:
@@ -578,14 +591,69 @@ def _answer(guard: Any, shared: _Shared, pending: Any, call_id: str, ids: _Ids, 
             raise
         if answer is False:
             return False  # a refusal needs no proof
-        if (not isinstance(answer, Mapping) or answer.get("type") != INTERRUPT_TYPE
-                or not isinstance(answer.get("id"), str)):
-            raise _stop("call_changed", _REASONS["call_changed"], pending, _NO_PROOF)
-        if answer["id"] != call_id:
-            continue  # the answer of another call: ask LangGraph for the next value, or pause again
-        if answer.get("call_sha256") != pending.call_sha256:
-            raise _stop("call_changed", _REASONS["call_changed"], pending, _CHANGED)
-        return answer
+        if not _names_a_call(answer):
+            return _UNUSABLE
+        if answer["id"] == call_id:
+            return answer
+        # The answer of another call: ask LangGraph for the next value, or pause again.
+
+
+#: A resume value that names no call. It releases nothing.
+_UNUSABLE = object()
+
+
+def _names_a_call(answer: Any) -> bool:
+    return isinstance(answer, Mapping) and answer.get("type") == INTERRUPT_TYPE and isinstance(answer.get("id"), str)
+
+
+def _values_read(scratchpad: Any) -> int:
+    """How many resume values this pass over the task has read already. LangGraph's counter is not moved."""
+    counter = getattr(scratchpad, "interrupt_counter", None)
+    state = getattr(getattr(counter, "_counter", counter), "__self__", None)
+    found = re.fullmatch(r"count\((\d+)\)", repr(state))
+    return int(found.group(1)) if found else 0
+
+
+def _stored_answer(shared: _Shared, call_id: str, ids: _Ids, config: Mapping[str, Any], ran_before: bool) -> Any:
+    """The answer that LangGraph already holds for this call, without taking it.
+
+    It is read before the call is decided: a grant or an ended taint window
+    can make the call one that needs no approval, and a person may have
+    refused it. None when there is no answer, or when the value is for a pause
+    of the tool itself. ``ran_before`` states that the tool paused the graph
+    in an earlier pass.
+    """
+    scratchpad: Any = (config.get("configurable") or {}).get(_scratchpad_key())
+    resume = getattr(scratchpad, "resume", None)
+    values = list(resume[_values_read(scratchpad):]) if isinstance(resume, list) else []
+    try:
+        values.append(scratchpad.get_null_resume(False))
+    except (AttributeError, TypeError):
+        pass
+    waits = shared.waits(ids.session, call_id)
+    for value in values:
+        if value is None:
+            continue
+        if _names_a_call(value):
+            if value["id"] == call_id:
+                return value
+            continue  # the answer of another call
+        # A plain value names no call. It is for the Guard when this call waits for a person. After a
+        # restart nobody can tell, and a plain no stops the call unless its tool paused the graph itself.
+        if value is False:
+            return False if waits or not ran_before else None
+        return _UNUSABLE if waits else None
+    return None
+
+
+def _take_stored(shared: _Shared, call_id: str, ids: _Ids, config: Mapping[str, Any], ran_before: bool) -> None:
+    """Take the stored answer of this call out of LangGraph, so that a pause of the tool does not get it."""
+    from langgraph.types import interrupt
+
+    while _stored_answer(shared, call_id, ids, config, ran_before) is not None:
+        value = _in_config(config, interrupt, None)
+        if not _names_a_call(value) or value["id"] == call_id:
+            return
 
 
 def _options(ids: _Ids, call_id: Optional[str]) -> Dict[str, Any]:
@@ -618,28 +686,75 @@ def _approves(answer: Any) -> bool:
     return isinstance(answer, Mapping) and answer.get("approved") is True
 
 
-def _ticket(guard: Any, shared: _Shared, interrupts: bool, info: Any, arguments: Any, call_id: Optional[str],
-            config: Mapping[str, Any]) -> Tuple[Any, Any]:
-    """Decide one call. Returns ``(ticket, key)``; ``key`` names the call for a pause inside the tool."""
+def _steps(guard: Any, shared: _Shared, interrupts: bool, info: Any, arguments: Any, call_id: Optional[str],
+           config: Mapping[str, Any]) -> Generator[Callable[[], Any], Any, Tuple[Any, Any]]:
+    """Decide one call. Yields each call of the Guard, which may wait for LumoAuth or for a person, and gets its
+    result. Returns ``(ticket, key)``; ``key`` names the call for a pause inside the tool."""
     ids = _ids(guard, shared, config, call_id)
     options = _options(ids, call_id)
     key = _inner_key(ids, call_id)
     kept = _take_inner(shared, key)
-    pause = interrupts and ids.pausable
-    if kept is None and not pause:
-        return guard.check(info, arguments, **options), key
+    if not (interrupts and ids.pausable):
+        if kept is None:
+            return (yield lambda: guard.check(info, arguments, **options)), key
+        try:
+            return (yield lambda: guard.begin(info, arguments, **options)), key
+        except ApprovalPending as waiting:
+            pending = waiting.pending
+        if _stands(kept, pending):
+            return kept, key
+        return (yield lambda: guard.check(info, arguments, **options)), key
+
+    name, ran_before = call_id or "", kept is not None
+
+    def release(answer: Any, returned: bool) -> Any:
+        """Give the answer to the Guard. Every answer that is not an approval of this call ends in a stop."""
+        shared.note_answer(ids.session, name)
+        if answer is not _UNUSABLE:
+            return guard.resolve(answer, info, arguments, returned=returned, require_digest=True, **options)
+        # The Guard closes the request and records the stop: an answer that names no call releases nothing.
+        none = {"type": INTERRUPT_TYPE, "approved": False, "id": name, "call_sha256": ""}
+        try:
+            return guard.resolve(none, info, arguments, returned=returned, **options)
+        except GuardError as error:
+            if error.reason != "call_changed":
+                raise
+            raise error_for("call_changed", f"{_REASONS['call_changed']}: {_NO_PROOF}.", tool=error.tool,
+                            capability=error.capability, risk=error.risk, detail=_NO_PROOF) from None
+
+    stored = _stored_answer(shared, name, ids, config, ran_before)
+    approved_before = kept is not None and kept.decision == "approved" and _approves(stored)
+    if stored is not None and not approved_before:
+        _take_stored(shared, name, ids, config, ran_before)
+        return (yield lambda: release(stored, True)), key
     try:
-        return guard.begin(info, arguments, **options), key
+        ticket = yield lambda: guard.begin(info, arguments, **options)
+        if stored is not None:
+            _take_stored(shared, name, ids, config, ran_before)
+        return ticket, key
     except ApprovalPending as waiting:
         pending = waiting.pending
-    stands = _stands(kept, pending)
-    if not pause:
-        return (kept if stands else guard.check(info, arguments, **options)), key
     # LangGraph gives the stored answer again in every pass, so it is read at the same place in every pass.
-    answer = _answer(guard, shared, pending, call_id or "", ids, config)
-    if stands and _approves(answer):
+    answer = _answer(guard, shared, pending, name, ids, config)
+    if _stands(kept, pending) and _approves(answer):
         return kept, key
-    return guard.resolve(answer, info, arguments, **options), key
+    return (yield lambda: release(answer, False)), key
+
+
+def _ticket(*args: Any) -> Tuple[Any, Any]:
+    """:func:`_steps` for sync code."""
+    steps = _steps(*args)
+    try:
+        work = next(steps)
+        while True:
+            try:
+                result = work()
+            except BaseException as exc:
+                work = steps.throw(exc)
+            else:
+                work = steps.send(result)
+    except StopIteration as done:
+        return done.value
 
 
 async def _in_thread(function: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
@@ -649,27 +764,20 @@ async def _in_thread(function: Callable[..., Any], *args: Any, **kwargs: Any) ->
     return await loop.run_in_executor(None, lambda: context.run(function, *args, **kwargs))
 
 
-async def _aticket(guard: Any, shared: _Shared, interrupts: bool, info: Any, arguments: Any,
-                   call_id: Optional[str], config: Mapping[str, Any]) -> Tuple[Any, Any]:
-    """:func:`_ticket` for async code. ``interrupt`` itself is called in the task, as LangGraph needs."""
-    ids = _ids(guard, shared, config, call_id)
-    options = _options(ids, call_id)
-    key = _inner_key(ids, call_id)
-    kept = _take_inner(shared, key)
-    pause = interrupts and ids.pausable
-    if kept is None and not pause:
-        return await guard.acheck(info, arguments, **options), key
+async def _aticket(*args: Any) -> Tuple[Any, Any]:
+    """:func:`_steps` for async code. ``interrupt`` itself is called in the task, as LangGraph needs."""
+    steps = _steps(*args)
     try:
-        return await _in_thread(guard.begin, info, arguments, **options), key
-    except ApprovalPending as waiting:
-        pending = waiting.pending
-    stands = _stands(kept, pending)
-    if not pause:
-        return (kept if stands else await guard.acheck(info, arguments, **options)), key
-    answer = _answer(guard, shared, pending, call_id or "", ids, config)
-    if stands and _approves(answer):
-        return kept, key
-    return await _in_thread(guard.resolve, answer, info, arguments, **options), key
+        work = next(steps)
+        while True:
+            try:
+                result = await _in_thread(work)
+            except BaseException as exc:
+                work = steps.throw(exc)
+            else:
+                work = steps.send(result)
+    except StopIteration as done:
+        return done.value
 
 
 def _bubbles(exc: BaseException) -> bool:
@@ -723,7 +831,8 @@ def _guarded_run(tool: Any, execute: Callable[[Any], Any], tool_input: Any, conf
     except GuardError as error:
         return _refusal(error, tool.name, call_id, policy.on_block)
     try:
-        result = execute(restore(ticket.arguments))
+        with guard.inside(ticket):
+            result = execute(restore(ticket.arguments))
     except BaseException as exc:
         _raised(guard, shared, ticket, key, exc)
         raise
@@ -741,7 +850,8 @@ async def _guarded_arun(tool: Any, execute: Callable[[Any], Any], tool_input: An
     except GuardError as error:
         return _refusal(error, tool.name, call_id, policy.on_block)
     try:
-        result = await execute(restore(ticket.arguments))
+        with guard.inside(ticket):
+            result = await execute(restore(ticket.arguments))
     except BaseException as exc:
         _raised(guard, shared, ticket, key, exc)
         raise
@@ -872,7 +982,8 @@ def _make_middleware() -> type:
             except GuardError as error:
                 return _refusal(error, request.tool_call.get("name") or "", call_id or "")
             try:
-                result = handler(_decided_request(request, ticket))
+                with self.guard.inside(ticket):
+                    result = handler(_decided_request(request, ticket))
             except BaseException as exc:
                 _raised(self.guard, self._shared, ticket, key, exc)
                 raise
@@ -889,7 +1000,8 @@ def _make_middleware() -> type:
             except GuardError as error:
                 return _refusal(error, request.tool_call.get("name") or "", call_id or "")
             try:
-                result = await handler(_decided_request(request, ticket))
+                with self.guard.inside(ticket):
+                    result = await handler(_decided_request(request, ticket))
             except BaseException as exc:
                 _raised(self.guard, self._shared, ticket, key, exc)
                 raise

@@ -181,6 +181,93 @@ the first call that needs a token raises that error.
 - Now: catch `LumoAuthConfigError` around the first call, or call `agent.authenticate()`
   right after the constructor to get the error at start-up.
 
+### A token goes to another origin only when you list it
+
+`agent.api_request()` sent the agent's access token to any URL that it got. That
+URL often comes from a model or from the result of a tool. The token now goes to
+LumoAuth only, and another origin raises `LumoAuthConfigError` before anything is sent.
+
+- Before: `agent.api_request("GET", "https://api.acme.com/documents/1")`
+- Now: `agent.api_request("GET", "https://api.acme.com/documents/1", allowed_origins=["https://api.acme.com"])`
+
+The same rule and the same argument apply to `DelegationChain.request()`,
+`JITContext.call_with_escalation()` and `SessionApiClient.request()`. An entry is
+an exact origin with `https`, or with `http` on `localhost`, `127.0.0.1` and
+`[::1]`. A redirect answer of a listed origin is returned and not followed. An API
+key goes to LumoAuth only, whatever the list holds.
+
+### `JITContext.call_with_escalation()` needs the permissions that you allow
+
+The API that is called names the missing permission, and it receives the JIT
+token. The new argument `allowed_details` lists the permissions that this API may
+ask for. You can pass a function `(details, origin) -> bool` as `allow_details` instead.
+
+- Before: the method requested every permission that a 403 answer named.
+- Now: pass `allowed_details=[{"type": ..., "actions": [...], "identifier": ...}]`.
+  Without one of the two, such a 403 answer raises `LumoAuthConfigError`. For a
+  permission that is broader than every entry, the method returns the original 403 answer. Calls that need no
+  permission work as before.
+
+The URL must now use `https`, except on `localhost`, `127.0.0.1` and `[::1]`. The
+method follows no redirect. The default justification names the origin of the API.
+
+### An empty credential or subject raises
+
+An empty value was used as "not given". The call then ran with another
+credential, or for the caller itself.
+
+- Before: `LumoAuth(api_key="")` read `LUMOAUTH_API_KEY`, and `client.auth.userinfo("")`
+  sent the API key.
+- Now: an empty or blank value raises `LumoAuthConfigError` or
+  `LumoAuthValidationError` before any request. Leave the argument out, or pass
+  `None`, when there is no value.
+
+This applies to `api_key`, to the answer of `token_provider` and to every access
+token that you pass to a call. It also applies to `actor_token` and
+`initial_access_token`, to `user_id` and `agent_id` of the permission checks, and
+to `on_behalf_of` of `client.jit.create_task()`.
+
+### A credential that cannot be sent raises
+
+This applies to a line break or another control character, and to a key or a
+token with a character outside ASCII. A client secret can hold such characters.
+
+- Before: such a value failed at the first request, and the error text could contain it.
+- Now: the constructor raises `LumoAuthConfigError`, or the first call that uses
+  the value raises. The message never contains the value. Remove the line break at the end
+  of a secret that you read from a file.
+
+### A path parameter that is empty, `.` or `..` raises
+
+- Before: `client.jit.get_status("..")` sent a request to another route.
+- Now: it raises `LumoAuthValidationError`, and the message names the parameter.
+  `client.api` refuses `.` and `..` too.
+
+### Access tokens with a binding that the SDK cannot check are refused
+
+- Before: a token with a `cnf` claim and no `jkt`, for example a token that is
+  bound to a client certificate, was accepted as a plain bearer token.
+- Now: the verifier raises `LumoAuthTokenError` with the code
+  `TOKEN_UNSUPPORTED_BINDING`. DPoP-bound tokens work as before.
+
+### Signing keys are read again after 10 minutes
+
+- Before: `JwksCache` kept the keys for one hour, or for the `ttl` that you set.
+- Now: `ttl` is at most 600 seconds. When the keys cannot be read, the old keys
+  stay usable until one hour after the last read that worked. After that the
+  verifier raises the code `TOKEN_KEYS_UNAVAILABLE`, and `require_access_token()`
+  answers 503.
+
+An RSA key with fewer than 2048 or more than 8192 bits is refused.
+
+### An answer has a size limit, and the timeout covers its body
+
+- Before: an answer could have any size, and a slow body could take longer than
+  the timeout.
+- Now: an answer over 32 MiB raises `LumoAuthNetworkError`. The limit is 1 MiB for
+  discovery documents, key sets and AAuth metadata. Set a higher `timeout` for a
+  large download with `agent.api_request()` or `jit.call()`.
+
 ## Added
 
 ### Enroll an agent by code, with no secret in an environment file
@@ -424,7 +511,21 @@ sandbox, and it does not detect injected text.
   the tool name and the arguments, binds the approval to the SHA-256 digest of
   the call (`call_sha256()`), and runs only that call. With a LumoAuth
   approval it redeems the approval for that digest before the tool runs.
-  Changed arguments at resume are refused.
+  Changed arguments at resume are refused. A refusal stays a refusal, also
+  when the agent gets the capability while the run waits. After an approval
+  the Guard decides the call again: a suspended agent, a protected path or
+  the budget still stops it.
+- The approval text shows at most five lines about the arguments. When a call
+  has more, the last line says how many are not shown. A value that a shell
+  would run is always shown.
+- The Guard reads the paths in the arguments and in commands in every form in
+  which a program can open them: links, `file:` addresses, `~name`, wildcards
+  and Windows paths. A call with more arguments than the Guard can read needs
+  a person.
+- An agent that a guarded tool runs shares the session of the outer run. After
+  the inner agent reads untrusted content, the outer agent needs approval to
+  send data out.
+- With Google ADK, the Guard also checks the streaming tools of a live run.
 - The Guard applies `max_steps` and `timeout_seconds` of the agent's budget to
   one run.
 - A suspended agent has its next tool call blocked at most `refresh_seconds`
@@ -470,6 +571,30 @@ environment names and handles the errors that `require_approval()` raises.
 
 ### Security
 
+- `DelegationChain.set_user_token()` and `handle_consent_callback()` remove the
+  delegated token of the session. Before, a session ID that got another person
+  kept the token of the first person, and the next `request()` used it.
+- `DelegationChain` replaces a delegated token that has expired. The new token has the
+  scopes and the `resource` of the earlier `exchange()`.
+- An entry of `~/.netrc` and the `auth` of a given `requests` session no longer
+  replace the credential of the SDK. Proxies from the environment still work.
+- `client.api` sends its requests only to the origin of the base URL. A redirect to
+  another origin raises `LumoAuthNetworkError`. This also protects a program that
+  has an older release of `lumoauth-api-client`.
+- `McpToken`, `WorkloadAttestation` and `LumoAuthFastAPI` no longer show the access
+  token, the client secret or the client's keys in their `repr`.
+- A token whose header or JSON is malformed raises `LumoAuthTokenError`, so
+  `require_access_token()` answers 401. It answered 500 before. A number that is
+  not finite is refused in every claim.
+- The verifier compares the key of a DPoP proof with the token before it checks
+  the signature of the proof.
+- The FastAPI login route answers 400 for a `max_age` with other digits than 0 to 9.
+  It answered 500 before.
+- `JITContext.call()` and the retry of `call_with_escalation()` send a DPoP proof
+  when the JIT token is bound to the agent's key.
+- `JitTokenClaims.covers()` returns `False` for an empty `identifier` and for a
+  malformed value, such as a string in place of the list of actions.
+- The AAuth metadata calls follow at most five redirects.
 - `JITContext.get_token()` raises `LumoAuthApprovalDeniedError`, without a
   request, for a JIT request that ended without an approval in this context. It
   raises `LumoAuthValidationError` for an answer without an access token.

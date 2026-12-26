@@ -157,7 +157,10 @@ def test_the_provider_is_called_for_each_request(fake_session):
 def test_a_header_that_the_caller_set_is_kept(fake_session):
     agent = _agent(fake_session, traceparent_provider=lambda: new_traceparent())
     own = "00-" + "9" * 32 + "-" + "8" * 16 + "-01"
-    agent._client._http.request("GET", "https://api.example/x", headers={"Traceparent": own}, raw=True)
+    agent._client._http.request(
+        "GET", "https://api.example/x", headers={"Traceparent": own}, raw=True,
+        allowed_origins=["https://api.example"],
+    )
     headers = fake_session.last[2]["headers"]
     assert headers == {"Traceparent": own, "Authorization": "Bearer at-1"}
 

@@ -89,7 +89,9 @@ def _app(cfg: LumoAuthFastAPI):
 
     @app.get("/api/orders")
     def orders(api=Depends(cfg.api_client)):
-        r = api.request("GET", "https://orders.acme.com/v1/orders?open=1")
+        r = api.request(
+            "GET", "https://orders.acme.com/v1/orders?open=1", allowed_origins=["https://orders.acme.com"]
+        )
         return {"status": r.status_code}
 
     session = MemorySession(app)

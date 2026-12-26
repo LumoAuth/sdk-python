@@ -262,7 +262,9 @@ def test_api_request_returns_raw_response(agent, fake_session):
 def test_api_request_accepts_full_url_and_json_alias(agent, fake_session):
     authenticated(agent, fake_session)
     fake_session.queue(FakeResponse(200, {}))
-    agent.api_request("POST", "https://api.other.example.com/x", json={"a": 1})
+    agent.api_request(
+        "POST", "https://api.other.example.com/x", json={"a": 1}, allowed_origins=["https://api.other.example.com"]
+    )
     method, url, kwargs = fake_session.last
     assert url == "https://api.other.example.com/x"
     assert kwargs["json"] == {"a": 1}

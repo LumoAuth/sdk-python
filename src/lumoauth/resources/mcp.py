@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, Literal, Optional
 from urllib.parse import urlsplit
 
+from lumoauth._credentials import checked_secret
 from lumoauth._http import HttpClient
 from lumoauth.errors import (
     LumoAuthConfigError,
@@ -57,10 +58,11 @@ class McpToken:
 
     ``token_type`` is ``"Bearer"`` or ``"DPoP"``. For a DPoP-bound token
     ``dpop`` is the signer that holds the key, and :meth:`headers` builds
-    the ``Authorization`` and ``DPoP`` headers of each request.
+    the ``Authorization`` and ``DPoP`` headers of each request. The token is
+    left out of the ``repr``.
     """
 
-    access_token: str
+    access_token: str = field(repr=False)
     token_type: str = "Bearer"
     expires_in: Optional[int] = None
     scope: Optional[str] = None
@@ -235,8 +237,8 @@ class McpResource:
         :meth:`McpToken.headers` signs each request to the MCP server.
         """
         validate_mcp_server_id(server_id)
-        token = subject_token
-        if not token and self._http.token_provider:
+        token = checked_secret(subject_token, "subject_token", LumoAuthValidationError)
+        if token is None and self._http.token_provider:
             token = self._http.token_provider()
         if not token:
             raise LumoAuthConfigError(

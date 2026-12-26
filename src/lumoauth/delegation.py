@@ -8,11 +8,12 @@ import logging
 import secrets
 import time
 import warnings
-from typing import Any, Dict, List, Optional, Protocol, Tuple, runtime_checkable
+from typing import Any, Dict, List, Optional, Protocol, Sequence, Tuple, runtime_checkable
 
 import requests
 
-from lumoauth._http import HttpClient, refuse_api_key_agent
+from lumoauth._credentials import checked_client_secret, require_token
+from lumoauth._http import HttpClient, check_destination, refuse_api_key_agent
 from lumoauth.dpop import DpopProofSigner, signer_for_token
 from lumoauth.errors import (
     LumoAuthApiError,
@@ -112,7 +113,7 @@ class DelegationChain:
         self._agent = agent
         self._redirect_uri = redirect_uri or ""
         self._app_client_id = app_client_id or None
-        self._app_client_secret = app_client_secret or None
+        self._app_client_secret = checked_client_secret(app_client_secret)
         # PKCE verifier and state of each consent in progress, by session id.
         self._pending_consents: Dict[str, Tuple[str, str]] = {}
         self._verify_tls: bool = getattr(agent, "_verify_tls", True)
@@ -132,6 +133,9 @@ class DelegationChain:
 
         # Cached delegated tokens, keyed by session id
         self._delegated_tokens: Dict[str, str] = {}
+        # Of each cached token: when it expires (0 = unknown), and the scopes
+        # and the resource it was asked for, to get the same one again.
+        self._delegated_terms: Dict[str, Tuple[float, List[str] | None, Optional[str]]] = {}
 
     # =========================================================================
     # Step 1: User consent flow
@@ -279,12 +283,12 @@ class DelegationChain:
             )
             return False
 
-        self._user_tokens[session_id] = _UserTokens(
+        self._set_user(session_id, _UserTokens(
             access_token=body["access_token"],
             refresh_token=body.get("refresh_token"),
             expires_at=time.time() + body.get("expires_in", 3600),
             scopes=body.get("scope", "").split(),
-        )
+        ))
         logger.info(
             "User consent obtained (session=%s, scopes=%s, refresh=%s)",
             session_id,
@@ -299,16 +303,24 @@ class DelegationChain:
         Use this when you already have a user's token (e.g. from an
         existing OAuth session) and don't need the consent redirect flow.
 
+        A delegated token that the session already has is dropped: the new
+        token can belong to another person. The next call exchanges the new
+        one. Call :meth:`exchange` first when you narrow the scopes.
+
         Args:
             session_id: Caller-defined session identifier.
             access_token: The user's valid access token.
+
+        Raises:
+            LumoAuthValidationError: *access_token* is empty or cannot be sent.
         """
-        self._user_tokens[session_id] = _UserTokens(
+        require_token(access_token, "access_token")
+        self._set_user(session_id, _UserTokens(
             access_token=access_token,
             refresh_token=None,
             expires_at=0,  # unknown — server will reject if expired
             scopes=[],
-        )
+        ))
         logger.info("User token registered directly (session=%s)", session_id)
 
     # =========================================================================
@@ -366,7 +378,12 @@ class DelegationChain:
         )
 
         token = body["access_token"]
-        self._delegated_tokens[session_id] = token
+        if self._user_tokens.get(session_id) is user:
+            # Not when the session got another person in the meantime.
+            expires_in = body.get("expires_in")
+            seconds = expires_in if isinstance(expires_in, (int, float)) else 0
+            self._delegated_terms[session_id] = (time.time() + seconds if seconds > 0 else 0, scopes, resource)
+            self._delegated_tokens[session_id] = token
         logger.info(
             "Token exchange successful (session=%s, expires_in=%s)",
             session_id,
@@ -387,28 +404,37 @@ class DelegationChain:
         data: Dict[str, Any] | None = None,
         params: Dict[str, Any] | None = None,
         timeout: int = 30,
+        allowed_origins: Optional[Sequence[str]] = None,
     ) -> requests.Response:
         """Make an API request using the delegated token for a session.
 
         The delegated token is obtained automatically via :meth:`exchange`
-        if one hasn't been cached yet.
+        if one hasn't been cached yet, or when the cached one has expired.
+        An expired token is replaced with the scopes and the resource of the
+        :meth:`exchange` that it came from.
 
         Args:
             session_id: Session identifying the delegation.
             method: HTTP verb (``GET``, ``POST``, etc.).
-            endpoint: Full URL or path appended to the agent's ``base_url``.
+            endpoint: Path appended to the agent's ``base_url``, or a full
+                URL. The delegated token goes to LumoAuth and to the
+                origins in *allowed_origins* only.
                 On a custom domain give the path without the
                 ``/orgs/{org_id}`` segment.
             data: JSON request body.
             params: Query-string parameters.
             timeout: Request timeout in seconds.
+            allowed_origins: Other origins that may get the token, as for
+                :meth:`LumoAuthAgent.api_request`.
 
         Returns:
             The :class:`requests.Response` object.
+
+        Raises:
+            LumoAuthConfigError: The URL has another origin. Nothing is sent.
         """
-        token = self._delegated_tokens.get(session_id)
-        if not token:
-            token = self.exchange(session_id)
+        check_destination(endpoint, self._http.base_url, allowed_origins)
+        token = self._delegated(session_id)
 
         return self._http.request(
             method,
@@ -418,6 +444,7 @@ class DelegationChain:
             timeout=timeout,
             bearer=token,
             dpop=signer_for_token(self._agent, token),
+            allowed_origins=allowed_origins,
             raw=True,
         )
 
@@ -461,9 +488,8 @@ class DelegationChain:
                 "Delegation chain too deep"). Subclasses ``RuntimeError``.
         """
         refuse_api_key_agent(self._agent, "DelegationChain.delegate_to_sub_agent()")
-        our_token = self._delegated_tokens.get(session_id)
-        if not our_token:
-            our_token = self.exchange(session_id)
+        require_token(sub_agent_token, "sub_agent_token")
+        our_token = self._delegated(session_id)
 
         logger.info("Creating nested delegation to sub-agent (session=%s)", session_id)
 
@@ -549,13 +575,13 @@ class DelegationChain:
         """
         user = self._user_tokens.get(session_id)
         if not user:
-            self._delegated_tokens.pop(session_id, None)
+            self._drop_delegated(session_id)
             self._pending_consents.pop(session_id, None)
             return True
 
         logger.info("Revoking delegation (session=%s)", session_id)
         self._user_tokens.pop(session_id, None)
-        self._delegated_tokens.pop(session_id, None)
+        self._drop_delegated(session_id)
 
         if not user.refresh_token or not self._app_client_id:
             logger.warning(
@@ -604,6 +630,23 @@ class DelegationChain:
         return session_id in self._delegated_tokens
 
     # -- private helpers ------------------------------------------------------
+
+    def _set_user(self, session_id: str, user: _UserTokens) -> None:
+        """Bind the session to the tokens of a person, who can be another one than before."""
+        self._user_tokens[session_id] = user
+        self._drop_delegated(session_id)
+
+    def _drop_delegated(self, session_id: str) -> None:
+        self._delegated_tokens.pop(session_id, None)
+        self._delegated_terms.pop(session_id, None)
+
+    def _delegated(self, session_id: str) -> str:
+        """The delegated token of the session: the cached one while it is valid, else a new one."""
+        token = self._delegated_tokens.get(session_id)
+        expires_at, scopes, resource = self._delegated_terms.get(session_id, (0, None, None))
+        if token and not (expires_at and time.time() >= expires_at):
+            return token
+        return self.exchange(session_id, scopes, resource=resource)
 
     def _exchange_tokens(
         self,
@@ -692,6 +735,8 @@ class DelegationChain:
             )
             return
 
+        if self._user_tokens.get(session_id) is not user:
+            return  # the session got another person in the meantime
         self._user_tokens[session_id] = _UserTokens(
             access_token=body["access_token"],
             refresh_token=body.get("refresh_token", user.refresh_token),

@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Dict, Mapping, Optional, Tuple
 from urllib.parse import urlencode, urlsplit
 
+from lumoauth._credentials import checked_client_secret
 from lumoauth._http import HttpClient
 from lumoauth._routes import format_path, normalize_custom_domain
 from lumoauth.errors import (
@@ -55,6 +56,8 @@ REFRESH_LEEWAY_SECONDS = 60
 # session cookie). LumoAuth rotates refresh tokens, and presenting a used one
 # again revokes every token of the sign-in.
 _REFRESH_REUSE_SECONDS = 30
+# str.isdigit() also accepts characters such as "²", which int() refuses.
+_WHOLE_NUMBER = re.compile(r"[0-9]{1,9}")
 # Browsers drop a cookie whose name and value are larger than this.
 _COOKIE_LIMIT_BYTES = 4096
 
@@ -223,7 +226,7 @@ class LumoAuthFastAPI:
     base_url: Optional[str] = None
     organization: Optional[str] = None
     client_id: str = ""
-    client_secret: Optional[str] = None
+    client_secret: Optional[str] = field(default=None, repr=False)
     callback_path: str = "/auth/callback"
     scope: str = "openid profile email"
     post_login_redirect: str = "/"
@@ -235,10 +238,10 @@ class LumoAuthFastAPI:
     response_mode: Optional[str] = None
     logout_allowed_origins: Any = ()
     authorization_details: Any = None
-    client_assertion: Any = None
-    client_attestation: Any = None
-    request_object_key: Any = None
-    dpop: Any = None
+    client_assertion: Any = field(default=None, repr=False)
+    client_attestation: Any = field(default=None, repr=False)
+    request_object_key: Any = field(default=None, repr=False)
+    dpop: Any = field(default=None, repr=False)
     _auth: Optional[AuthResource] = field(default=None, repr=False, compare=False)
     _refresh_lock: Any = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
     _refresh_locks: Dict[str, Any] = field(default_factory=dict, init=False, repr=False, compare=False)
@@ -252,6 +255,7 @@ class LumoAuthFastAPI:
         self.custom_domain = normalize_custom_domain(self.custom_domain)
         if not self.client_id:
             raise LumoAuthConfigError("client_id is required")
+        checked_client_secret(self.client_secret)
         if self.response_mode is not None and self.response_mode not in _CALLBACK_RESPONSE_MODES:
             raise LumoAuthConfigError(
                 "response_mode must be 'query.jwt' or 'jwt' (a signed response), or 'query': "
@@ -457,7 +461,7 @@ class LumoAuthFastAPI:
         previous = previous or {}
         kept: Dict[str, Any] = {"access_token": tokens["access_token"]}
         expires_in = tokens.get("expires_in")
-        if isinstance(expires_in, (int, float)) or (isinstance(expires_in, str) and expires_in.isdigit()):
+        if isinstance(expires_in, (int, float)) or (isinstance(expires_in, str) and _WHOLE_NUMBER.fullmatch(expires_in)):
             kept["expires_at"] = int(time.time()) + int(expires_in)
         refresh_token = tokens.get("refresh_token") or previous.get("refresh_token")
         if refresh_token:
@@ -555,13 +559,18 @@ class LumoAuthFastAPI:
         proof that carries the nonce. A bearer token goes out as ``Bearer``.
 
         Use it as ``api: SessionApiClient = Depends(lumo.api_client)``, then
-        ``api.request("GET", "https://api.example.com/orders")``.
+        ``api.request("GET", "https://api.example.com/orders",
+        allowed_origins=["https://api.example.com"])``. Name the origin of
+        your API: the token goes to no other address.
         """
         token = self.access_token(request)
         token_type = (_read_state(request).get("tokens") or {}).get("token_type")
         bound = self._dpop_signer is not None and str(token_type or "").lower() == "dpop"
         return SessionApiClient(
-            token, dpop=self._dpop_signer if bound else None, timeout=self.request_timeout_seconds
+            token,
+            dpop=self._dpop_signer if bound else None,
+            timeout=self.request_timeout_seconds,
+            base_url=self.custom_domain or self.base_url or "",
         )
 
     def _refresh(self, refresh_token: str) -> Dict[str, Any]:
@@ -877,18 +886,25 @@ class SessionApiClient:
     proof. The access token is not in the ``repr``.
     """
 
-    def __init__(self, access_token: str, *, dpop: Any = None, timeout: float = 10.0) -> None:
+    def __init__(self, access_token: str, *, dpop: Any = None, timeout: float = 10.0, base_url: str = "") -> None:
         self._token = access_token
         self.dpop = dpop
-        self._http = HttpClient("", timeout=timeout)
+        self._http = HttpClient(base_url, timeout=timeout)
 
     @property
     def token_type(self) -> str:
         return "DPoP" if self.dpop is not None else "Bearer"
 
     def request(self, method: str, url: str, **kwargs: Any) -> Any:
-        """Send one request (``json``, ``data``, ``params``, ``headers``, ``timeout``); returns the ``requests.Response``."""
-        allowed = {k: kwargs[k] for k in ("json", "data", "params", "headers", "timeout") if k in kwargs}
+        """Send one request (``json``, ``data``, ``params``, ``headers``, ``timeout``); returns the ``requests.Response``.
+
+        ``allowed_origins`` lists the origins of your APIs, such as
+        ``["https://api.example.com"]``. The token goes to LumoAuth and to
+        these only; another address raises :class:`~lumoauth.LumoAuthConfigError`.
+        A redirect answer of your API is returned and not followed.
+        """
+        names = ("json", "data", "params", "headers", "timeout", "allowed_origins")
+        allowed = {k: kwargs[k] for k in names if k in kwargs}
         return self._http.request(method, url, bearer=self._token, dpop=self.dpop, raw=True, **allowed)
 
     def headers(self, method: str, url: str) -> Dict[str, str]:
@@ -1172,7 +1188,7 @@ def _sign_in_parameters(
         if any(not _ACR_VALUE.match(v) for v in values):
             return {}, "acr_values must be values separated by one space"
     if "max_age" in extra:
-        if not extra["max_age"].isdigit() or len(extra["max_age"]) > 9:
+        if not _WHOLE_NUMBER.fullmatch(extra["max_age"]):
             return {}, "max_age must be a whole number of seconds"
         extra["max_age"] = str(int(extra["max_age"]))
     if "resource" in extra:

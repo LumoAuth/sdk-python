@@ -13,7 +13,9 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 from urllib.parse import urlencode, urlsplit
 
+from lumoauth._credentials import checked_secret, require_token
 from lumoauth._http import HttpClient
+from lumoauth._routes import LOOPBACK_HOSTS
 from lumoauth.authorization_details import (
     AuthorizationDetails,
     authorization_details_param,
@@ -310,7 +312,6 @@ IDENTITY_ASSERTION_TYP = "oauth-id-jag+jwt"
 IDENTITY_ASSERTION_GRANT_PROFILE = "urn:ietf:params:oauth:grant-profile:id-jag"
 
 _PURPOSE = re.compile(r"[\x21-\x7e]{1,64}")
-_LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
 
 
 @dataclass(frozen=True)
@@ -438,7 +439,7 @@ def _external_token_endpoint(url: Any) -> str:
     if (
         not host
         or scheme not in ("https", "http")
-        or (scheme == "http" and host not in _LOOPBACK_HOSTS)
+        or (scheme == "http" and host not in LOOPBACK_HOSTS)
         or parts.fragment
         or "#" in url
         or "@" in parts.netloc
@@ -795,6 +796,9 @@ class AuthResource:
         ``dpop`` sends a DPoP proof with the exchange, so the issued token is
         bound to that key (needed for MCP servers that require DPoP).
         """
+        # An empty actor token must not turn the exchange into one without an actor.
+        require_token(subject_token, "subject_token")
+        checked_secret(actor_token, "actor_token", LumoAuthValidationError)
         data: Dict[str, str] = {
             "grant_type": TOKEN_EXCHANGE_GRANT,
             "subject_token": subject_token,
@@ -1739,7 +1743,7 @@ class AuthResource:
         """
         if not isinstance(metadata, Mapping):
             raise LumoAuthValidationError("register_client() needs the client metadata as a mapping")
-        if initial_access_token:
+        if checked_secret(initial_access_token, "initial_access_token", LumoAuthValidationError):
             headers = {"Authorization": f"Bearer {initial_access_token}"}
         elif self._http.api_key:
             headers = {"X-API-Key": self._http.api_key}
@@ -1795,7 +1799,7 @@ class AuthResource:
         then uses the DPoP scheme with a proof (``ath``), and a
         ``use_dpop_nonce`` answer is retried once with a new proof.
         """
-        if access_token:
+        if access_token is not None:
             return self._http.call("oauth.userinfo", bearer=access_token, dpop=dpop)
         return self._http.call("oauth.userinfo")
 

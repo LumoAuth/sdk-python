@@ -7,11 +7,20 @@ import json
 import functools
 import logging
 import time
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Callable, Mapping, Protocol, Sequence, runtime_checkable
 
 import requests
 
-from lumoauth._http import HttpClient, refuse_api_key_agent
+from lumoauth._credentials import checked_secret, require_token
+from lumoauth._http import (
+    ANY_ORIGIN,
+    HttpClient,
+    _origin_text,
+    check_destination,
+    is_https_or_loopback,
+    refuse_api_key_agent,
+)
+from lumoauth.authorization_details import check_authorization_details
 from lumoauth.dpop import signer_for_token
 from lumoauth.errors import (
     LumoAuthApiError,
@@ -114,7 +123,7 @@ class JITContext:
                 are made with this token instead of the agent's own.
         """
         self._agent = agent
-        self._delegated_token = delegated_token
+        self._delegated_token = checked_secret(delegated_token, "delegated_token", LumoAuthValidationError)
         self.task_id: str | None = None
         #: The parent task that LumoAuth recorded for the current task, or ``None``.
         self.parent_task_id: str | None = None
@@ -192,6 +201,7 @@ class JITContext:
             LumoAuthValidationError: The answer holds no access token.
         """
         refuse_api_key_agent(self._agent, "delegate_on_behalf_of()")
+        require_token(user_token, "user_token")
         logger.info("Exchanging tokens for on-behalf-of delegation")
 
         actor_token = self._agent.access_token or ""
@@ -447,7 +457,10 @@ class JITContext:
             url,
             json=data,
             timeout=timeout,
-            headers={"Authorization": f"Bearer {jit_token}"},
+            bearer=jit_token,
+            # Only for a JIT token that is itself bound to the agent's key.
+            dpop=signer_for_token(self._agent, jit_token),
+            allowed_origins=ANY_ORIGIN,  # the caller chose the token and the address
             raw=True,
         )
 
@@ -511,27 +524,77 @@ class JITContext:
         method: str,
         url: str,
         *,
-        justification: str = "Required for user request",
+        allowed_details: Sequence[Mapping[str, Any]] | None = None,
+        allow_details: Callable[[dict[str, Any], str], bool] | None = None,
+        allowed_origins: Sequence[str] | None = None,
+        justification: str | None = None,
         data: dict[str, Any] | None = None,
         timeout: int = 30,
     ) -> requests.Response:
-        """Call an API, automatically requesting JIT permission on 403.
+        """Call an API, and request the JIT permission that a 403 answer names.
 
         When the server returns ``403`` with an
-        ``Insufficient-Authorization-Details`` header, this method
-        automatically requests the missing permission, obtains a JIT
-        token, and retries the request once. The retry is sent only when
-        the request has the exact status ``"approved"``. In every other case
-        the method returns the original ``403`` answer, so check
-        ``status_code`` of the result.
+        ``Insufficient-Authorization-Details`` header, this method checks
+        the named permission against ``allowed_details``, or asks
+        ``allow_details``. It then requests that permission, obtains a JIT token and retries the
+        request once. The retry is sent only when the request has the exact
+        status ``"approved"``. The API that is called names the permission
+        and receives the token, so your code has to say which permissions
+        it may ask for.
+
+        The method returns the original ``403`` answer when the permission
+        is not allowed or not approved, so check ``status_code`` of the
+        result. It does not follow redirects: a redirect answer is returned
+        as it is.
+
+        Example::
+
+            resp = jit.call_with_escalation(
+                "GET", "https://storage.example.com/report_q4.pdf",
+                allowed_details=[{"type": "file_access", "actions": ["read"], "identifier": "report_q4.pdf"}],
+                allowed_origins=["https://storage.example.com"],
+            )
 
         Args:
             method: HTTP verb.
-            url: Target URL.
-            justification: Passed to :meth:`request_permission`.
+            url: Target URL: ``https``, or ``http`` on this machine. A path
+                is a path of LumoAuth.
+            allowed_details: The permissions that this API may ask for, as
+                RFC 9396 objects. What the API asks for must be no broader
+                than one entry. Both have the same ``type`` and name the same
+                members. Every value of a list is in the list of the entry,
+                and every other value is equal. ``"*"`` has no special
+                meaning here. An empty list allows nothing.
+            allow_details: A function ``(details, origin) -> bool`` in place
+                of the list. Only ``True`` allows the permission.
+            allowed_origins: Other origins that may get the agent's token,
+                as for :meth:`LumoAuthAgent.api_request`. The first attempt
+                carries that token, so list the origin of the API.
+            justification: Passed to :meth:`request_permission`. The default
+                text names the origin of the API.
             data: JSON body for POST/PUT.
             timeout: HTTP timeout.
+
+        Raises:
+            LumoAuthConfigError: The API asked for a permission and
+                neither ``allowed_details`` nor ``allow_details`` is set. Or
+                the URL has an origin that is not in ``allowed_origins``;
+                then nothing is sent.
+            LumoAuthValidationError: The URL is not ``https``, or one of
+                the two options is malformed, or both are set. No request
+                is sent.
         """
+        if allowed_details is not None and allow_details is not None:
+            raise LumoAuthValidationError("Pass allowed_details or allow_details, not both.")
+        if allow_details is not None and not callable(allow_details):
+            raise LumoAuthValidationError("allow_details must be a function. Pass a list as allowed_details.")
+        allowed = None if allowed_details is None else check_authorization_details(allowed_details, allow_empty=True)
+        address = f"{self._http.base_url}{url}" if url.startswith("/") else url
+        if not is_https_or_loopback(address):
+            raise LumoAuthValidationError(
+                "call_with_escalation() needs an https:// URL (http:// only for localhost, 127.0.0.1 and [::1])"
+            )
+        check_destination(address, self._http.base_url, allowed_origins)
         # First attempt with the base token
         token = self._bearer()
         resp = self._http.request(
@@ -541,6 +604,8 @@ class JITContext:
             timeout=timeout,
             bearer=token,
             dpop=signer_for_token(self._agent, token),
+            allow_redirects=False,
+            allowed_origins=allowed_origins,
             raw=True,
         )
 
@@ -555,18 +620,81 @@ class JITContext:
         # read is no reason to ask for anything: the 403 stands.
         try:
             required_authz = json.loads(base64.b64decode(header))
-        except ValueError:
+        except (ValueError, RecursionError):
             return resp
         if not isinstance(required_authz, dict):
             return resp
+        origin = _origin_text(address)
+        if allow_details is not None:
+            permitted = allow_details(required_authz, origin) is True
+        elif allowed is not None:
+            permitted = any(_no_broader(required_authz, entry) for entry in allowed)
+        else:
+            raise LumoAuthConfigError(
+                f"{origin} answered 403 and asks for a permission. The SDK requests it only when you allow it: "
+                "pass allowed_details or allow_details to call_with_escalation()."
+            )
+        if not permitted:
+            logger.warning("%s asked for a permission that allowed_details or allow_details does not allow", origin)
+            return resp  # the original 403
         logger.info("Auto-escalating: requesting JIT for %s", required_authz)
 
         result = self.request_permission(
-            required_authz, justification=justification
+            required_authz,
+            justification=justification or f"Requested by the API at {origin} for a call of the agent",
         )
         if result.get("status") != "approved":
             logger.warning("JIT escalation not approved: %s", result.get("status"))
             return resp  # return original 403
 
         jit_token = self.get_token(result["request_id"])
-        return self.call(jit_token, method, url, data=data, timeout=timeout)
+        return self._http.request(
+            method,
+            url,
+            json=data,
+            timeout=timeout,
+            bearer=jit_token,
+            dpop=signer_for_token(self._agent, jit_token),
+            allow_redirects=False,
+            allowed_origins=allowed_origins,
+            raw=True,
+        )
+
+
+_LIST_MEMBERS = ("actions", "locations")
+_KNOWN_MEMBERS = ("type", *_LIST_MEMBERS, "identifier")
+
+
+def _no_broader(asked: Mapping[str, Any], allowed: Mapping[str, Any]) -> bool:
+    """Whether the permission that an API asks for is within an entry of the caller.
+
+    This is not the check of a JIT token (:meth:`JitTokenClaims.covers`). A
+    member that is left out means "not limited", so both sides must name the
+    same members. A member that the caller did not name is refused.
+    """
+    if not asked or set(asked) != set(allowed):
+        return False
+    for name, value in asked.items():
+        if name not in _KNOWN_MEMBERS and name.strip().lower() in _KNOWN_MEMBERS:
+            return False  # "Actions" is not "actions"
+        if name in _LIST_MEMBERS:
+            if not isinstance(value, list) or not all(isinstance(v, str) and v.strip() for v in value):
+                return False
+        elif name in _KNOWN_MEMBERS and not (isinstance(value, str) and value.strip()):
+            return False
+        limit = allowed[name]
+        if isinstance(value, list) and isinstance(limit, (list, tuple)):
+            if not value or not all(any(_same(v, one) for one in limit) for v in value):
+                return False
+        elif not _same(value, limit):
+            return False
+    return True
+
+
+def _same(one: Any, other: Any) -> bool:
+    """Deep equality of JSON values in which ``True`` is not ``1``."""
+    if isinstance(one, dict) and isinstance(other, dict):
+        return set(one) == set(other) and all(_same(one[key], other[key]) for key in one)
+    if isinstance(one, (list, tuple)) and isinstance(other, (list, tuple)):
+        return len(one) == len(other) and all(_same(a, b) for a, b in zip(one, other))
+    return type(one) is type(other) and bool(one == other)

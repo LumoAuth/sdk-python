@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from typing import Any, Callable, Optional
 
+from lumoauth._credentials import checked_client_secret, checked_secret
 from lumoauth._env import env
-from lumoauth._http import HttpClient
+from lumoauth._http import HttpClient, same_origin
 from lumoauth._routes import normalize_custom_domain, strip_org_segment
-from lumoauth.errors import LumoAuthConfigError
+from lumoauth.errors import LumoAuthConfigError, LumoAuthNetworkError, LumoAuthValidationError
 from lumoauth.resources import (
     AbacResource,
     AgentsResource,
@@ -57,7 +58,9 @@ class LumoAuth:
     ==================  =========================
 
     Args:
-        api_key: API key sent as ``X-API-Key``.
+        api_key: API key sent as ``X-API-Key``. An empty string raises
+            :class:`~lumoauth.LumoAuthConfigError`: leave the argument out
+            to read the environment, or to send no key.
         base_url: LumoAuth instance URL.
         org_id: Organization ID (required for org-scoped endpoints, unless
             ``custom_domain`` is set).
@@ -68,7 +71,8 @@ class LumoAuth:
             ``org_id`` is not needed. A malformed value raises
             :class:`~lumoauth.LumoAuthConfigError`.
         token_provider: Zero-argument callable returning a bearer token;
-            when it yields a token it wins over ``api_key``.
+            when it yields a token it wins over ``api_key``. ``None`` means
+            "no token"; an empty string is an error.
         timeout: Default request timeout in seconds.
         skip_cert_validation: Disable TLS verification (local dev only).
         client_id: Client ID of an application. The calls that authenticate
@@ -105,7 +109,9 @@ class LumoAuth:
             base_url or env("LUMOAUTH_URL") or _DEFAULT_BASE_URL
         ).rstrip("/")
         self.org_id: Optional[str] = org_id or env("LUMOAUTH_ORG_ID")
-        self.api_key: Optional[str] = api_key or env("LUMOAUTH_API_KEY")
+        self.api_key: Optional[str] = checked_secret(
+            api_key if api_key is not None else env("LUMOAUTH_API_KEY"), "api_key"
+        )
         self.timeout: float = timeout
         self.client_id: Optional[str] = client_id or env("LUMOAUTH_CLIENT_ID")
         #: Called for each request; gives the W3C ``traceparent`` to send, or ``None``.
@@ -122,7 +128,7 @@ class LumoAuth:
             traceparent_provider=traceparent_provider,
         )
 
-        client_secret = client_secret or env("LUMOAUTH_CLIENT_SECRET")
+        client_secret = checked_client_secret(client_secret or env("LUMOAUTH_CLIENT_SECRET"))
 
         # Resource namespaces. The client secret is kept by the resources
         # that use it, not on the client.
@@ -171,6 +177,12 @@ class LumoAuth:
         On a custom domain the generated client sends each request to the
         domain, without the ``/orgs/{orgId}`` segment of the path. Its
         methods still take ``org_id``: pass any value, it is not sent.
+
+        The generated client gets the credential of this client, so it sends
+        requests to the origin of ``base_url`` only. A redirect to another
+        origin raises :class:`~lumoauth.LumoAuthNetworkError`, and a path
+        parameter that is ``.`` or ``..`` raises
+        :class:`~lumoauth.LumoAuthValidationError`.
         """
         if self._api is None:
             try:
@@ -189,7 +201,7 @@ class LumoAuth:
                 class _RefreshingConfiguration(lumoauth_api_client.Configuration):
                     @property
                     def access_token(self) -> Any:
-                        return token_provider()
+                        return checked_secret(token_provider(), "The token of token_provider")
 
                     @access_token.setter
                     def access_token(self, value: Any) -> None:
@@ -223,8 +235,48 @@ class LumoAuth:
                         return super().param_serialize(*args, **kwargs)
 
                 api_client_class = _CustomDomainApiClient
-            self._api = api_client_class(configuration=configuration)
+            self._api = _confined(api_client_class(configuration=configuration), self.base_url)
         return self._api
+
+
+def _confined(api: Any, base_url: str) -> Any:
+    """Keep a generated client on the origin of *base_url*, whatever its release.
+
+    Its HTTP library follows redirects by itself, with every header except
+    ``Authorization`` and, on 307 and 308, with the body. Every request and
+    every redirect of a pool manager goes through ``urlopen``.
+    """
+    rest_client = getattr(api, "rest_client", None)
+    if rest_client is not None:
+        pool: Any = getattr(rest_client, "pool_manager", None)
+        if not callable(getattr(pool, "urlopen", None)):
+            raise LumoAuthConfigError(
+                "This release of lumoauth-api-client cannot be used as client.api: the SDK cannot "
+                "keep its requests on the LumoAuth host. Install a release that fits this SDK."
+            )
+        send = pool.urlopen
+
+        def urlopen(method: str, url: str, *args: Any, **kwargs: Any) -> Any:
+            if not same_origin(url, base_url):
+                raise LumoAuthNetworkError(
+                    "A request or a redirect of client.api names another origin than the base URL. "
+                    "It was not sent, because the request holds a credential."
+                )
+            return send(method, url, *args, **kwargs)
+
+        pool.urlopen = urlopen
+
+    serialize = api.param_serialize
+
+    def param_serialize(*args: Any, **kwargs: Any) -> Any:
+        params = kwargs.get("path_params", args[2] if len(args) > 2 else None)
+        for name, value in dict(params or {}).items():
+            if str(value) in (".", ".."):
+                raise LumoAuthValidationError(f"invalid {name}: a dot segment cannot be part of a path")
+        return serialize(*args, **kwargs)
+
+    api.param_serialize = param_serialize
+    return api
 
 
 def __getattr__(name: str) -> Any:

@@ -61,7 +61,7 @@ class WorkloadAttestation:
     ``subject``, ``issuer``, ...). ``raw`` is the whole answer.
     """
 
-    access_token: str
+    access_token: str = field(repr=False)
     token_type: str
     expires_in: Optional[int]
     scope: Optional[str]
@@ -547,7 +547,7 @@ class AgentsResource:
         """
         if not isinstance(connection_id, str) or not connection_id.strip():
             raise LumoAuthValidationError("get_connection_token() needs the connection_id")
-        if user_id is not None and (not isinstance(user_id, str) or not user_id):
+        if user_id is not None and (not isinstance(user_id, str) or not user_id.strip()):
             raise LumoAuthValidationError("user_id must be the user's ID or e-mail address")
         body: Dict[str, Any] = {"user_id": user_id} if user_id else {}
         answer = self._http.call(

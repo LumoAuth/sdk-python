@@ -11,7 +11,8 @@ import base64
 import hashlib
 import importlib
 import json
-from typing import Any, Dict, Tuple
+import math
+from typing import Any, Dict, List, Tuple
 
 from lumoauth.errors import LumoAuthConfigError, LumoAuthValidationError
 
@@ -50,6 +51,11 @@ _CURVES = {"P-256": "secp256r1", "P-384": "secp384r1", "P-521": "secp521r1"}
 _CURVE_ALG = {"P-256": "ES256", "P-384": "ES384", "P-521": "ES512"}
 _CURVE_NAMES = {v: k for k, v in _CURVES.items()}
 _HASHES = {"256": "SHA256", "384": "SHA384", "512": "SHA512"}
+_MAX_JSON_DEPTH = 64  # levels of objects and lists in a header or a payload
+# The size of an RSA key that is used for a check. A smaller key is too weak,
+# and a check with a much larger one takes seconds.
+MIN_RSA_BITS = 2048
+MAX_RSA_BITS = 8192
 # Members that must never appear in a public JWK (RFC 7518 §6).
 _PRIVATE_MEMBERS = ("d", "p", "q", "dp", "dq", "qi", "oth", "k")
 
@@ -84,13 +90,34 @@ def b64url_decode(text: str) -> bytes:
         raise LumoAuthValidationError("invalid base64url value") from exc
 
 
+def _finite(text: str) -> float:
+    """A number of a token. ``NaN`` and an infinite number would pass a comparison of times."""
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError("not a finite number")
+    return value
+
+
 def _json_part(raw: bytes, what: str) -> Dict[str, Any]:
     try:
-        value = json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError) as exc:
+        value = json.loads(raw.decode("utf-8"), parse_constant=_finite, parse_float=_finite)
+    except (ValueError, UnicodeDecodeError, RecursionError) as exc:
         raise LumoAuthValidationError(f"JWS {what} is not valid JSON") from exc
     if not isinstance(value, dict):
         raise LumoAuthValidationError(f"JWS {what} must be a JSON object")
+    level: List[Any] = [value]
+    depth = 0
+    while level:
+        depth += 1
+        if depth > _MAX_JSON_DEPTH:
+            # Python cannot write out or compare a value that is nested without limit.
+            raise LumoAuthValidationError(f"JWS {what} is nested too deeply")
+        level = [
+            child
+            for item in level
+            for child in (item.values() if isinstance(item, dict) else item)
+            if isinstance(child, (dict, list))
+        ]
     return value
 
 
@@ -195,7 +222,7 @@ def public_key_from_jwk(jwk: Dict[str, Any]) -> Any:
     try:
         if kty == "EC":
             crv = jwk.get("crv")
-            if crv not in _CURVES:
+            if not isinstance(crv, str) or crv not in _CURVES:
                 raise LumoAuthValidationError(f"unsupported EC curve {crv!r}")
             curve = getattr(ec, _CURVES[crv].upper())()
             x = int.from_bytes(b64url_decode(jwk["x"]), "big")
@@ -208,6 +235,10 @@ def public_key_from_jwk(jwk: Dict[str, Any]) -> Any:
         if kty == "RSA":
             n = int.from_bytes(b64url_decode(jwk["n"]), "big")
             e = int.from_bytes(b64url_decode(jwk["e"]), "big")
+            if not MIN_RSA_BITS <= n.bit_length() <= MAX_RSA_BITS:
+                raise LumoAuthValidationError(
+                    f"an RSA key must have {MIN_RSA_BITS} to {MAX_RSA_BITS} bits"
+                )
             return rsa.RSAPublicNumbers(e, n).public_key()
     except KeyError as exc:
         raise LumoAuthValidationError(f"JWK is missing the member {exc.args[0]!r}") from exc
@@ -223,7 +254,11 @@ def jwk_thumbprint(jwk: Dict[str, Any]) -> str:
     ``e, kty, n`` (RSA); lexicographic order, no whitespace.
     """
     kty = jwk.get("kty") if isinstance(jwk, dict) else None
-    members = {"EC": ("crv", "kty", "x", "y"), "OKP": ("crv", "kty", "x"), "RSA": ("e", "kty", "n")}.get(kty)
+    members = (
+        {"EC": ("crv", "kty", "x", "y"), "OKP": ("crv", "kty", "x"), "RSA": ("e", "kty", "n")}.get(kty)
+        if isinstance(kty, str)
+        else None
+    )
     if members is None:
         raise LumoAuthValidationError(f"cannot thumbprint a JWK of type {kty!r}")
     try:
@@ -247,7 +282,7 @@ def _hash_for(alg: str) -> Any:
 
 
 def _check_alg(alg: str) -> None:
-    if alg not in ASYMMETRIC_ALGS:
+    if not isinstance(alg, str) or alg not in ASYMMETRIC_ALGS:
         raise LumoAuthValidationError(f"unsupported or forbidden JWS algorithm {alg!r}")
 
 

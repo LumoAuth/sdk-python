@@ -17,6 +17,7 @@ to LumoAuth is made per tool call, apart from the snapshot refresh.
 from __future__ import annotations
 
 import atexit
+import contextlib
 import contextvars
 import copy
 import hashlib
@@ -37,7 +38,7 @@ from . import hooks
 from ._core import approval_text, budget as budget_rules, contract, hard_rules
 from ._core.budget import ApprovalLimits, ApprovalMeter, RunLimits
 from ._core.canonical import Unserializable, arguments_sha256, call_sha256
-from ._core.classify import Classification, ToolInfo, ToolLabel, classify, name_problem
+from ._core.classify import Classification, ToolInfo, ToolLabel, classify, declared_arguments, name_problem
 from ._core.decide import ALLOW, APPROVE, REASONS, Decision, SnapshotView, decide
 from ._core.environment import Env, current_env
 from .approvals import (
@@ -75,6 +76,30 @@ INTERRUPT_TYPE = "lumoauth_guard_approval"
 
 _SESSION: "contextvars.ContextVar[Optional[str]]" = contextvars.ContextVar("lumoauth_guard_session", default=None)
 _RUN: "contextvars.ContextVar[Optional[str]]" = contextvars.ContextVar("lumoauth_guard_run", default=None)
+
+
+class _Outer:
+    """The guarded tool call that is running in this context."""
+
+    __slots__ = ("session", "over", "parent")
+
+    def __init__(self, session: str, parent: "Optional[_Outer]" = None) -> None:
+        self.session = session
+        #: Set at the end of the call where the context cannot be put back.
+        self.over = False
+        self.parent = parent
+
+
+_OUTER: "contextvars.ContextVar[Optional[_Outer]]" = contextvars.ContextVar("lumoauth_guard_outer", default=None)
+
+
+def _outer_call() -> Optional[_Outer]:
+    """The innermost guarded tool call that is still running in this context."""
+    outer = _OUTER.get()
+    while outer is not None and outer.over:
+        outer = outer.parent
+    return outer
+
 
 SETUP_COMMAND = "python -m lumoauth.guard setup"
 
@@ -404,14 +429,20 @@ class Guard:
         annotations: Optional[Mapping[str, Any]] = None,
         label: Any = None,
         server: Optional[str] = None,
+        parameters: Any = None,
     ) -> ToolInfo:
-        """The :class:`ToolInfo` of a tool. A label given here wins over ``labels=`` of the Guard."""
+        """The :class:`ToolInfo` of a tool. A label given here wins over ``labels=`` of the Guard.
+
+        ``parameters`` is the schema of the arguments, as the framework holds
+        it: a JSON schema or a Pydantic model class. The Guard reads only the
+        names of the arguments in it.
+        """
         if label is not None and not isinstance(label, ToolLabel):
             label = ToolLabel.from_mapping(label)
         if label is None:
             label = self._labels.get(name)
         return ToolInfo(name=name, description=description or "", annotations=dict(annotations or {}),
-                        label=label, server=server)
+                        label=label, server=server, declared=declared_arguments(parameters))
 
     def tools(self, tools: Any, *, labels: Optional[Mapping[str, Any]] = None, **options: Any) -> List[Any]:
         """Wrap a list of tools in one call. Every tool keeps its type, name and schema.
@@ -484,6 +515,8 @@ class Guard:
         run_key = run_id or uuid.uuid4().hex
         run_token = _RUN.set(run_key)
         session_token = _SESSION.set(session or _SESSION.get() or run_key)
+        # A block that names its session itself wins over the tool call around it.
+        outer_token = _OUTER.set(None if session else _OUTER.get())
         with self._lock:
             self._runs.setdefault(run_key, _Run(self._clock()))
         try:
@@ -491,10 +524,28 @@ class Guard:
         finally:
             _RUN.reset(run_token)
             _SESSION.reset(session_token)
+            _OUTER.reset(outer_token)
             if run_id is None:
                 with self._lock:
                     self._runs.pop(run_key, None)
                     self._run_traces.pop(run_key, None)
+
+    @contextlib.contextmanager
+    def inside(self, ticket: Ticket) -> Iterator[None]:
+        """Run the tool of a ticket in this block. The calls that the tool makes belong to the session of the
+        ticket, also those of an agent that the tool runs (SPEC §11.11)."""
+        token = _OUTER.set(_Outer(ticket.session))
+        try:
+            yield
+        finally:
+            _OUTER.reset(token)
+
+    def _enter(self, ticket: Ticket) -> _Outer:
+        """:meth:`inside` for a framework that calls one function before the tool and one after it. The caller sets
+        ``over`` on the result at the end."""
+        outer = _Outer(ticket.session, _outer_call())
+        _OUTER.set(outer)
+        return outer
 
     def end_run(self, run_id: str) -> None:
         """Forget a run that an adapter named itself."""
@@ -565,6 +616,11 @@ class Guard:
 
     def _keys(self, session: Optional[str], run: Optional[str]) -> Tuple[str, str]:
         run_key = run or _RUN.get() or "process"
+        outer = _outer_call()
+        if outer is not None:
+            # SPEC §11.11: the agent that a tool runs keeps the session of the outer run, whatever the
+            # framework names for it. What the inner agent read counts for the outer one.
+            return outer.session, run_key
         session_key = session or _SESSION.get() or run_key
         return session_key, run_key
 
@@ -753,7 +809,7 @@ class Guard:
         text = approval_text.build(
             tool=tool.name, capability=cls.capability, risk=cls.risk, why=why, args=frozen, server=cls.server,
             mcp_tool=cls.mcpTool, command_args=cls.command_names, command=cls.command,
-            hard_rule=decision.reason == "hard_rule_approve",
+            declared=tool.declared, hard_rule=decision.reason == "hard_rule_approve",
         )
         request = ApprovalRequest(
             title=text.title, description=text.description, tool=tool.name, capability=cls.capability, risk=cls.risk,
@@ -775,14 +831,28 @@ class Guard:
         if reason is not None:
             raise self._stop(reason, ticket.classification, budget_rules.REASONS[reason], ticket.arguments)
 
-    def _answered(self, ticket: Ticket, answer: ApprovalAnswer, may_remember: bool) -> Ticket:
-        """Turn a person's answer into a ticket, or raise the stop."""
+    def _answered(self, ticket: Ticket, answer: ApprovalAnswer, may_remember: bool,
+                  shown: Optional[ApprovalRequest] = None,
+                  again: Optional[Callable[[], Tuple[str, Any]]] = None) -> Ticket:
+        """Turn a person's answer into a ticket, or raise the stop.
+
+        ``shown`` is the request that the person saw. ``again`` decides the
+        same call once more: a caller that waited for the person gives it,
+        because the machine and the agent can change meanwhile.
+        """
         session = self._session(ticket.session)
         with self._lock:
             if answer.status in (APPROVED, REFUSED, EXPIRED):
                 session.meter.answered(answer.status == APPROVED, self._clock())
         cls = ticket.classification
         if answer.status == APPROVED:
+            if again is not None:
+                # SPEC §11.7: a lock, a suspended agent, a hard rule or the budget stops the call after the
+                # wait too. The approval is not redeemed for a call that does not run.
+                kind, value = again()
+                may_remember = may_remember and kind == "ask" and value[3]
+                if kind == "ask":
+                    self._same_rule(shown, value[0], value[1].reason, ticket)
             record: Dict[str, Any] = {"action_id": answer.action_id}
             if answer.token:
                 # A LumoAuth approval is used for this exact call, once.
@@ -804,6 +874,12 @@ class Guard:
         raise self._stop("approval_unavailable", cls, "This call needs approval, and no person could be asked",
                          ticket.arguments, answer.detail)
 
+    def _same_rule(self, shown: Optional[ApprovalRequest], now: ApprovalRequest, reason: str, ticket: Ticket) -> None:
+        """Stop a call that a rule protects now, when the person was shown another reason."""
+        if shown is not None and reason == "hard_rule_approve" and now.why != shown.why:
+            raise self._stop("call_changed", ticket.classification, budget_rules.REASONS["call_changed"],
+                             ticket.arguments, "a rule that the person was not shown protects this call now")
+
     def check(
         self,
         tool: ToolInfo,
@@ -822,18 +898,33 @@ class Guard:
         kind, value = self._decide(tool, arguments, session, run, call_id)
         if kind == "ticket":
             return self._admit(value)
-        request, _decision, ticket, may_remember = value
-        state = self._session(ticket.session)
-        with state.gate:  # one request at a time for a session
-            if may_remember and self._remembered(ticket.session, ticket.classification.capability):
-                return self._admit(_replace(ticket, decision="approved", approved_on="remembered"))
+        first: Ticket = value[2]
+        state = self._session(first.session)
+
+        def again() -> Tuple[str, Any]:
+            """The decision on the same frozen arguments, as the machine and the agent are now."""
+            return self._decide(tool, first.arguments, first.session, first.run, call_id)
+
+        waited = not state.gate.acquire(blocking=False)  # one request at a time for a session
+        if waited:
+            state.gate.acquire()
+        try:
+            if waited:
+                # Another call of the session was asked about meanwhile: its answer or its result can change
+                # this decision.
+                kind, value = again()
+                if kind == "ticket":
+                    return self._admit(value)
+            request, _decision, ticket, may_remember = value
             self._may_ask(ticket.session, ticket)
             answer = ApprovalAnswer(UNAVAILABLE, "no approval channel is configured")
             for approver in self.channels.order():
                 answer = approver.ask(request, may_remember=may_remember)
                 if answer.status != UNAVAILABLE:
                     break
-            return self._admit(self._answered(ticket, answer, may_remember))
+            return self._admit(self._answered(ticket, answer, may_remember, request, again))
+        finally:
+            state.gate.release()
 
     def _admit(self, ticket: Ticket) -> Ticket:
         """Count the call against its run. The count and the limit test are one step."""
@@ -993,12 +1084,15 @@ class Guard:
         run: Optional[str] = None,
         channel: str = "interrupt",
         require_digest: bool = False,
+        returned: bool = False,
     ) -> Ticket:
         """Finish a paused approval with the person's answer and the call as it is NOW.
 
         ``require_digest=True`` accepts an approval only as the mapping of
         :func:`approve`, which names the call by id and digest. Use it where
         the framework does not tie an answer to one tool call id.
+        ``returned=True`` states that the framework came back to this call,
+        for an adapter that has the answer before it calls :meth:`begin` again.
 
         ``answer`` is the value that the framework resumed with: ``True``,
         ``False``, or the mapping of :func:`approve` / :func:`deny`.
@@ -1010,18 +1104,25 @@ class Guard:
         mapping of :func:`approve` works, because it carries the seal.
 
         The whole decision runs again first, so a lock, a suspended agent, a
-        hard rule or the budget still stops the call after an approval.
+        hard rule or the budget still stops the call after an approval. The
+        answer counts also when the call needs no approval any more: a person
+        who was asked and did not approve stops the call, whatever was
+        granted meanwhile.
         """
         pending_id = call_id or (str(answer.get("id") or "") if isinstance(answer, Mapping) else "")
         with self._lock:
             # Taken out here, in one step: of two answers for one request only the first has it.
             stored = self._pending.pop(pending_id, None)
+            if stored is not None and returned:
+                stored.passes += 1
         kind, value = self._decide(tool, arguments, session or (stored.session if stored else None),
                                    run or (stored.run if stored else None), pending_id)
         if kind == "ticket":
-            # The call no longer needs approval (a grant arrived meanwhile).
-            return self._admit(value)
-        _request, _decision, ticket, may_remember = value
+            # The call needs no approval any more. The answer is read all the same: a refusal stays a refusal.
+            ticket, may_remember, request, reason = value, False, None, value.reason
+        else:
+            request, decision, ticket, may_remember = value
+            reason = decision.reason
         cls = ticket.classification
         expected, problem = self._approved_digest(answer, pending_id, stored, require_digest)
         if expected and expected == ticket.call_sha256:
@@ -1046,6 +1147,8 @@ class Guard:
         else:
             approved, remember = answer, False
         status = APPROVED if approved is True else REFUSED if approved is False else EXPIRED
+        if status == APPROVED and stored is not None and request is not None:
+            self._same_rule(stored.request, request, reason, ticket)
         return self._admit(self._answered(ticket, ApprovalAnswer(status, "", channel, remember=remember), may_remember))
 
     # ── After the call ─────────────────────────────────────────────────────
@@ -1108,7 +1211,8 @@ class Guard:
         """Check, run ``function(**ticket.arguments)`` and finish. Raises :class:`GuardError` for a stop."""
         ticket = self.check(tool, arguments, **options)
         try:
-            result = function(**ticket.arguments)
+            with self.inside(ticket):
+                result = function(**ticket.arguments)
         except BaseException as exc:
             self.finish(ticket, outcome="failed", error_code=exc.__class__.__name__[:64])
             raise
@@ -1120,7 +1224,8 @@ class Guard:
         """:meth:`call` for an async function."""
         ticket = await self.acheck(tool, arguments, **options)
         try:
-            result = await function(**ticket.arguments)
+            with self.inside(ticket):
+                result = await function(**ticket.arguments)
         except BaseException as exc:
             self.finish(ticket, outcome="failed", error_code=exc.__class__.__name__[:64])
             raise

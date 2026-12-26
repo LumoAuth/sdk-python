@@ -8,18 +8,22 @@ import email.utils
 import logging
 import math
 import time
-from typing import TYPE_CHECKING, Any, Callable, Dict, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, Mapping, Optional, Sequence
 
 from urllib.parse import urljoin, urlsplit
 
 import requests
+import urllib3
 
+from lumoauth._credentials import checked_secret, require_token
 from lumoauth._routes import (
+    LOOPBACK_HOSTS,
     ROUTES,
     format_path,
     issuer_url,
     normalize_custom_domain,
     org_api_base,
+    path_segment,
     strip_org_segment,
 )
 from lumoauth.trace import TRACEPARENT_HEADER, resolve_traceparent
@@ -93,6 +97,11 @@ class HttpClient:
       path carries the ``/orgs/{org_id}`` segment, and ``org_id`` is not
       needed. ``base_url`` is then not used for any request. The rule
       itself is in :mod:`lumoauth._routes`.
+    - Only the credential of the client is sent: an entry of ``~/.netrc``
+      and the ``auth`` of a given session never replace it. Proxies and the
+      CA bundle of the environment are used as ``requests`` uses them.
+    - An answer has at most :data:`MAX_RESPONSE_BYTES` bytes after
+      decompression, and its body must arrive within the timeout.
     """
 
     def __init__(
@@ -113,7 +122,7 @@ class HttpClient:
         self.custom_domain: Optional[str] = normalize_custom_domain(custom_domain)
         self.base_url = self.custom_domain or (base_url or "").rstrip("/")
         self.org_id = org_id
-        self.api_key = api_key
+        self.api_key = checked_secret(api_key, "api_key")
         self.token_provider = token_provider
         self.timeout = timeout
         self.verify_tls = verify_tls
@@ -138,6 +147,7 @@ class HttpClient:
                 "org_id is required for this call — pass org_id to the client "
                 "constructor or set LUMOAUTH_ORG_ID."
             )
+        path_segment("org_id", self.org_id)  # refuses a dot segment
         return f"/orgs/{self.org_id}/api/v1{path}"
 
     def _fill_route(self, route: str, path_params: Optional[Mapping[str, Any]]):
@@ -243,6 +253,8 @@ class HttpClient:
         prepare: Optional[Callable[[], Mapping[str, Any]]] = None,
         bearer: Optional[str] = None,
         traceparent: Optional[str] = None,
+        max_bytes: Optional[int] = None,
+        allowed_origins: Optional[Sequence[str]] = None,
     ) -> Any:
         """Send a request to a path (joined to ``base_url``) or a full URL.
 
@@ -273,6 +285,14 @@ class HttpClient:
         (:mod:`lumoauth.trace`). ``traceparent`` is the caller's value for
         this one call; an invalid value is not sent. A ``traceparent`` in
         ``headers`` is kept as it is.
+
+        A credential of the SDK (``bearer``, or that of the client) goes to
+        the origin of ``base_url`` and to ``allowed_origins`` only, see
+        :func:`check_destination`. A request to one of the latter follows no
+        redirect, and it never carries the API key.
+
+        ``max_bytes`` is the limit of the answer in place of
+        :data:`MAX_RESPONSE_BYTES`.
         """
         if path_or_url.startswith(("http://", "https://")):
             url = path_or_url
@@ -285,6 +305,13 @@ class HttpClient:
                 "The address of a request is a full http(s) URL or a path that starts with '/'."
             )
 
+        own = auth and (self.token_provider is not None or bool(self.api_key))
+        away = False
+        if bearer is not None or own:
+            away = check_destination(url, self.base_url, allowed_origins)
+            if away and allowed_origins is not ANY_ORIGIN:
+                allow_redirects = False
+
         hdrs: Dict[str, str] = dict(headers or {})
         if not any(name.lower() == TRACEPARENT_HEADER for name in hdrs):
             # The header is not part of a DPoP proof, and both attempts of a
@@ -292,20 +319,27 @@ class HttpClient:
             hdrs[TRACEPARENT_HEADER] = resolve_traceparent(traceparent, self.traceparent_provider)
         signer = dpop
         proof_token: Optional[str] = None
-        if bearer:
+        if bearer is not None:
+            # An empty token is an error: the request must not go out with
+            # the credential of the client in its place.
+            require_token(bearer, "The access token")
             if dpop is not None:
                 hdrs["Authorization"] = f"DPoP {bearer}"
                 proof_token = bearer
             else:
                 hdrs["Authorization"] = f"Bearer {bearer}"
         elif auth and "Authorization" not in hdrs and "X-API-Key" not in hdrs:
-            token = self.token_provider() if self.token_provider else None
+            token = checked_secret(
+                self.token_provider() if self.token_provider else None, "The token of token_provider"
+            )
             if token:
                 if self.dpop is not None:
                     signer, proof_token = self.dpop, token
                     hdrs["Authorization"] = f"DPoP {token}"
                 else:
                     hdrs["Authorization"] = f"Bearer {token}"
+            elif self.api_key and away:
+                raise LumoAuthConfigError(_OTHER_ORIGIN_KEY)
             elif self.api_key:
                 # The server accepts API keys via X-API-Key (leaving the
                 # Authorization header free for bearer tokens).
@@ -314,6 +348,7 @@ class HttpClient:
         send_method = method.upper()
         send_params = dict(params) if params else None
         redirects = 0
+        seconds = timeout if timeout is not None else self.timeout
 
         while True:
             for attempt in (0, 1):
@@ -327,6 +362,8 @@ class HttpClient:
                 if add_proof:
                     send_headers["DPoP"] = signer.create_proof(send_method, url, access_token=proof_token)
                 _refuse_misplaced_agent_key(url, self.base_url, send_headers, send_data)
+                _check_headers(send_headers)
+                started = time.monotonic()
                 try:
                     # The HTTP library never follows a redirect by itself: it
                     # removes only ``Authorization`` on the way to another
@@ -339,14 +376,22 @@ class HttpClient:
                         data=send_data,
                         params=send_params,
                         headers=send_headers,
-                        timeout=timeout if timeout is not None else self.timeout,
+                        timeout=seconds,
                         verify=self.verify_tls,
                         allow_redirects=False,
+                        auth=OWN_CREDENTIAL,
+                        stream=True,
                     )
+                except (requests.exceptions.InvalidHeader, UnicodeError):
+                    # The text of this exception holds the value of the header.
+                    raise LumoAuthValidationError(
+                        "A header of the request has a value that cannot be sent."
+                    ) from None
                 except requests.RequestException as exc:
                     raise LumoAuthNetworkError(
                         f"Request to {url} failed: {exc}", cause=exc
                     ) from exc
+                read_body(resp, max_bytes or MAX_RESPONSE_BYTES, seconds, started)
                 if not add_proof:
                     break
                 signer.observe_response(url, resp.headers)
@@ -497,6 +542,114 @@ _TOKEN_MEMBERS = ("subject_token", "actor_token", "assertion")
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 
 
+#: The most bytes of an answer, after decompression.
+MAX_RESPONSE_BYTES = 32 * 1024 * 1024
+#: The same for a discovery document, a key set and other metadata.
+MAX_METADATA_BYTES = 1024 * 1024
+
+
+class _OwnCredential(requests.auth.AuthBase):
+    """Keeps the headers of the SDK.
+
+    Without an ``auth`` value ``requests`` looks for the host in ``~/.netrc``
+    and writes that entry over the ``Authorization`` header. The user
+    information of a URL is used as before, but only when the request has no
+    ``Authorization`` header of its own.
+    """
+
+    def __call__(self, request: Any) -> Any:
+        user, password = requests.utils.get_auth_from_url(request.url)
+        if (user or password) and "Authorization" not in request.headers:
+            return requests.auth.HTTPBasicAuth(user, password)(request)
+        return request
+
+
+#: The ``auth`` argument of every request of the SDK.
+OWN_CREDENTIAL = _OwnCredential()
+
+
+def read_body(resp: Any, limit: int, timeout: Any, started: float) -> None:
+    """Read the body of a streamed answer into *resp*, within a size and a time.
+
+    ``resp.content``, ``resp.text`` and ``resp.json()`` then work as for an
+    answer that was not streamed. *started* is the ``time.monotonic()`` of
+    the start of the request.
+
+    Raises:
+        LumoAuthNetworkError: The body is larger than *limit* bytes after
+            decompression, it did not arrive in time, or it cannot be read.
+    """
+    if not isinstance(resp, requests.Response):
+        return  # a stand-in that holds its body already
+    deadline = started + timeout if isinstance(timeout, (int, float)) else None
+    origin = _origin_text(resp.url)
+    try:
+        chunks, size = [], 0
+        for chunk in _body_parts(resp):
+            size += len(chunk)
+            if size > limit:
+                raise LumoAuthNetworkError(f"The answer of {origin} is larger than {limit} bytes.")
+            if deadline is not None and time.monotonic() > deadline:
+                raise LumoAuthNetworkError(f"The answer of {origin} did not arrive within {timeout} seconds.")
+            chunks.append(chunk)
+    except (requests.RequestException, urllib3.exceptions.HTTPError, OSError) as exc:
+        resp.close()
+        raise LumoAuthNetworkError(f"The answer of {origin} could not be read: {exc}", cause=exc) from exc
+    except LumoAuthNetworkError:
+        resp.close()
+        raise
+    resp._content = b"".join(chunks)
+    resp._content_consumed = True  # type: ignore[attr-defined]
+
+
+def _body_parts(resp: requests.Response) -> Iterator[bytes]:
+    if getattr(resp, "_content", False) is not False:
+        yield resp.content  # an adapter that read the body itself
+        return
+    read1 = getattr(resp.raw, "read1", None)
+    if read1 is None:
+        # urllib3 before 2.x: small parts, so that the time is checked often.
+        yield from resp.iter_content(1024)
+        return
+    while True:
+        # Returns what has arrived. A read of a fixed size waits for all of
+        # it, and a server that sends one byte at a time could hold it.
+        part = read1(65536, decode_content=True)
+        if not part:
+            return
+        yield part
+
+
+def _check_headers(headers: Mapping[str, Any]) -> None:
+    """Refuse a header value that cannot be sent. The message never holds the value."""
+    for name, value in headers.items():
+        if isinstance(value, bytes):
+            value = value.decode("latin-1")
+        if isinstance(value, str) and (
+            any(ord(char) < 0x20 or ord(char) == 0x7F for char in value)
+            or value[:1].isspace()
+            or (name.lower() in ("authorization", "x-api-key") and not value.isascii())
+        ):
+            raise LumoAuthValidationError(
+                f"The {name} header has a line break, another control character, white space at the "
+                "start or a character that is not allowed."
+            )
+
+
+def is_https_or_loopback(url: str) -> bool:
+    """``True`` for an ``https`` address, and for ``http`` on this machine."""
+    if not isinstance(url, str) or "\\" in url or any(ord(char) <= 0x20 or ord(char) == 0x7F for char in url):
+        return False
+    try:
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower()
+    except ValueError:
+        return False
+    if not host or parts.username is not None:
+        return False
+    return parts.scheme == "https" or (parts.scheme == "http" and host in LOOPBACK_HOSTS)
+
+
 #: The number of redirects on one origin that a request follows.
 MAX_REDIRECTS = 5
 
@@ -570,6 +723,52 @@ def same_origin(url: str, base_url: str) -> bool:
         ) == (own.scheme.lower(), (own.hostname or "").lower(), own.port or _DEFAULT_PORTS.get(own.scheme.lower()))
     except ValueError:
         return False
+
+
+#: ``allowed_origins`` of a call whose caller passed both the token and the address.
+ANY_ORIGIN: Sequence[str] = ("*",)
+_OTHER_ORIGIN_KEY = "An API key goes to LumoAuth only. This request has another address, so it was not sent."
+
+
+def check_destination(path_or_url: Any, base_url: str, allowed_origins: Optional[Sequence[str]]) -> bool:
+    """Refuse an address that must not get a credential of the SDK.
+
+    ``False`` for LumoAuth itself, and ``True`` for one of *allowed_origins*.
+    The address often comes from a model or from the result of a tool, so
+    another origin is refused before anything is sent.
+
+    Raises:
+        LumoAuthConfigError: The address has another origin.
+        LumoAuthValidationError: *allowed_origins* is not a list of origins.
+    """
+    origins: Sequence[str] = ()
+    if allowed_origins is not None and allowed_origins is not ANY_ORIGIN:
+        if not isinstance(allowed_origins, (list, tuple, set, frozenset)) or not all(map(_is_origin, allowed_origins)):
+            raise LumoAuthValidationError(
+                "allowed_origins must be a list of origins such as https://api.example.com, without a path "
+                "(http only for localhost, 127.0.0.1 and [::1])."
+            )
+        origins = tuple(allowed_origins)
+    if not isinstance(path_or_url, str) or not path_or_url.startswith(("http://", "https://")):
+        return False  # a path: request() appends it to the base URL, or refuses it
+    if same_origin(path_or_url, base_url):
+        return False
+    if allowed_origins is ANY_ORIGIN:
+        return True
+    if is_https_or_loopback(path_or_url) and any(same_origin(path_or_url, origin) for origin in origins):
+        return True
+    raise LumoAuthConfigError(
+        "This request has an address outside LumoAuth, so it was not sent: it would carry an access token. "
+        "List the origin in allowed_origins when this API may get the token, or get a token for the API: "
+        "require_user_authorization(), a JIT token or get_connection_token()."
+    )
+
+
+def _is_origin(value: Any) -> bool:
+    if not is_https_or_loopback(value) or "*" in value:
+        return False
+    parts = urlsplit(value)
+    return value.lower() == f"{parts.scheme}://{parts.netloc}".lower()
 
 
 def _is_agent_key(value: Any) -> bool:

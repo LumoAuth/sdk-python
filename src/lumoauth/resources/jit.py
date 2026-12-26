@@ -112,6 +112,8 @@ class JitResource:
         """
         if parent_task_id is not None and (not isinstance(parent_task_id, str) or not parent_task_id.strip()):
             raise LumoAuthValidationError("parent_task_id must be the id of a task")
+        if on_behalf_of is not None and (not isinstance(on_behalf_of, str) or not on_behalf_of.strip()):
+            raise LumoAuthValidationError("on_behalf_of is empty. Leave it out when the agent acts for itself.")
         body: Dict[str, Any] = {}
         if name:
             body["name"] = name

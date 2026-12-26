@@ -132,7 +132,8 @@ agent = LumoAuthAgent()        # reads LUMOAUTH_* and AGENT_* environment variab
 agent.authenticate()
 
 if agent.is_allowed("document:read", context={"id": "doc_99"}):
-    resp = agent.api_request("GET", "https://api.acme.com/documents/doc_99")
+    resp = agent.api_request("GET", "https://api.acme.com/documents/doc_99",
+                             allowed_origins=["https://api.acme.com"])   # may get the agent's token
     print(resp.json())
 ```
 
@@ -334,7 +335,14 @@ user's permissions requests `openid profile email authz:read`.
 
 Every constructor argument falls back to an environment variable. Production
 code can therefore keep credentials out of the source. An argument always has
-priority over the environment, and an empty variable counts as unset.
+priority over the environment, and an empty variable counts as unset. An empty
+`api_key` argument raises `LumoAuthConfigError`, so a missing value never turns
+into another credential.
+
+An API key and an access token must be printable ASCII text. A client secret can
+hold other characters, but no control character such as a line break. For any
+other value the SDK raises `LumoAuthConfigError` or `LumoAuthValidationError`.
+The message never contains the value.
 
 | Variable | Used by | Meaning | Default |
 |---|---|---|---|
@@ -1185,7 +1193,8 @@ app.include_router(lumo.router(), prefix="/auth")
 
 @app.get("/orders")
 def orders(api: SessionApiClient = Depends(lumo.api_client)):
-    return api.request("GET", "https://api.example.com/orders").json()
+    return api.request("GET", "https://api.example.com/orders",
+                       allowed_origins=["https://api.example.com"]).json()
 ```
 
 - `client_assertion` (a `ClientAssertionSigner`, or a function that returns
@@ -1600,14 +1609,30 @@ authenticates as itself, and `authorization_details` is required.
 
 #### Authenticated HTTP requests
 
-`api_request()` adds the agent's bearer token to a request. It accepts a full
-URL, or a path that it appends to the base URL. It returns a
+`api_request()` adds the agent's bearer token to a request. It accepts a path
+that it appends to the base URL, or a full URL. It returns a
 `requests.Response`.
 
 ```python
-resp = agent.api_request("GET", "https://api.acme.com/documents/123")
-resp = agent.api_request("POST", "https://api.acme.com/search", data={"query": "Q4 revenue"})
+resp = agent.api_request("GET", f"/orgs/{agent.org_id}/api/v1/agents/me")
+resp = agent.api_request("POST", "https://api.acme.com/search", data={"query": "Q4 revenue"},
+                         allowed_origins=["https://api.acme.com"])
 ```
+
+The token goes to LumoAuth only. A URL with another origin raises
+`LumoAuthConfigError`, and nothing is sent. To call your own API, list its
+origin in `allowed_origins`:
+
+- An entry is an exact origin: scheme, host and port, without a path. It must
+  use `https`, except on `localhost`, `127.0.0.1` and `[::1]`.
+- Write the list in your code. Never build it from the URL of the call, because
+  that URL can come from a model or from the result of a tool.
+- A redirect answer of a listed origin is returned and not followed.
+- An API key goes to LumoAuth only, also when the list names another origin.
+
+`DelegationChain.request()`, `JITContext.call_with_escalation()` and
+`SessionApiClient.request()` have the same rule and the same argument.
+`JITContext.call()` sends the token that you pass to the address that you pass.
 
 #### Require a capability with a decorator
 
@@ -1621,7 +1646,8 @@ from lumoauth import LumoAuthAgent, require_capability
 class ResearchAgent(LumoAuthAgent):
     @require_capability("web:search")
     def search(self, query: str) -> dict:
-        return self.api_request("POST", "https://api.acme.com/search", data={"query": query}).json()
+        return self.api_request("POST", "https://api.acme.com/search", data={"query": query},
+                                allowed_origins=["https://api.acme.com"]).json()
 ```
 
 #### Register the agent
@@ -1695,8 +1721,14 @@ What you get:
 - **Approvals for one exact call.** The Guard writes the approval text from
   the tool name and the arguments. It binds the approval to a SHA-256 digest
   of the call and runs only that call. Changed arguments at resume are
-  refused. A LumoAuth approval is redeemed for that digest before the tool
-  runs.
+  refused. A refusal stays a refusal, also when the agent gets the capability
+  while the run waits. A LumoAuth approval is redeemed for that digest before
+  the tool runs.
+- **Protected files.** No capability lets a tool open the Guard's own files or
+  a credential store such as `~/.ssh`. The Guard checks the paths in the
+  arguments in every form in which a program can open them. A person must
+  always approve a write to files that run code later, such as `.git/hooks`
+  or `.mcp.json`.
 - **A kill switch.** Suspend the agent in LumoAuth: its next tool call is
   blocked at most `refresh_seconds` later (60 by default, 30 at least). An
   agent that cannot reach LumoAuth runs for at most 360 seconds on its last
@@ -2088,19 +2120,42 @@ result = jit.request_permission(
 that is missing. `call_with_escalation()` reads the header, requests the
 permission, gets a JIT token and retries the call once.
 
+The API names the permission and also receives the JIT token. Your code
+therefore has to list the permissions that this API may ask for:
+
 ```python
 with JITContext(agent) as jit:
     jit.create_task(name="Ad-hoc data access")
     resp = jit.call_with_escalation(
         "GET",
         "https://api.acme-corp.com/v1/documents/doc_9982",
+        allowed_details=[
+            {"type": "document_access", "actions": ["read"], "identifier": "doc_9982"},
+        ],
+        allowed_origins=["https://api.acme-corp.com"],   # may get the agent's token
         justification="User asked for a summary of doc_9982",
     )
 ```
 
-`call_with_escalation()` repeats the call only when the request has the
-exact status `approved`. In every other case it returns the original 403
-response, so check `status_code` of the result.
+- What the API asks for must be no broader than one entry. Both must have the
+  same `type` and name the same members. Every value of a list, such as
+  `actions`, must be in the list of the entry. Every other value must be equal.
+- A permission without a member that the entry names is refused, because it is
+  wider. A member that the entry does not name is refused too. `"*"` has no
+  special meaning in this list.
+- For any other rule, pass a function as `allow_details=`. It gets
+  `(details, origin)`, and only `True` allows the permission.
+- Without `allowed_details` or `allow_details`, a 403 answer that names a
+  permission raises `LumoAuthConfigError`. Calls that need no permission work
+  without them.
+- The method returns the original 403 response when the permission is not
+  allowed or not approved. Check `status_code` of the result.
+- The first attempt carries the agent's token. List the origin of the API in
+  `allowed_origins`, or the call raises `LumoAuthConfigError`.
+- The URL must use `https`, except on `localhost`, `127.0.0.1` and `[::1]`.
+  Redirects are not followed.
+- The default justification names the origin of the API, so a reviewer can see
+  who asked.
 
 **On behalf of a user.** Call `jit.delegate_on_behalf_of(user_token)` before
 `create_task()`. The later requests then act as the user, through the agent.
@@ -2194,7 +2249,8 @@ chain.handle_consent_callback("session_1", code, state=returned_state)
 
 # 3. Exchange for a delegated token, and use it
 token = chain.exchange("session_1", scopes=["documents:read"])
-resp = chain.request("session_1", "GET", "https://api.acme.com/documents/abc")
+resp = chain.request("session_1", "GET", "https://api.acme.com/documents/abc",
+                     allowed_origins=["https://api.acme.com"])
 ```
 
 - The URL asks for `openid` plus your scopes, and `offline_access` when you
@@ -2215,6 +2271,12 @@ Already hold a user token from another sign-in? Skip the consent step:
 chain.set_user_token("session_1", user_access_token)
 token = chain.exchange("session_1")
 ```
+
+A session belongs to one person at a time. A new `set_user_token()` or
+`handle_consent_callback()` for the same session ID removes the delegated token
+of the session. The next `request()` exchanges the new user token. Call
+`exchange()` again first when you narrow the scopes. An expired delegated token
+is replaced with the same scopes and the same `resource`.
 
 **Audience.** Pass `resource`, the absolute https URL of the target API, to
 bind the token to that API. LumoAuth puts it in the token's `aud` claim.
@@ -2710,9 +2772,12 @@ if not claims.has_scope("tools:read"): ...
 ```
 
 - `issuer` is the organization issuer, `{base_url}/orgs/{org}/api/v1`. The
-  SDK reads `{issuer}/.well-known/openid-configuration` for the `jwks_uri`,
-  caches the keys, and fetches them again once when a token names an unknown
-  `kid`.
+  SDK reads `{issuer}/.well-known/openid-configuration` for the `jwks_uri`
+  and caches the keys for at most 10 minutes. An unknown `kid` causes one more
+  read, at most once in 30 seconds.
+- When the keys cannot be read, the SDK uses the old keys until one hour after
+  the last read that worked. After that it raises `LumoAuthTokenError` with the
+  code `TOKEN_KEYS_UNAVAILABLE`. It tries again after 30 seconds.
 - For an organization on its own domain, pass `custom_domain="auth.acme.com"`
   and leave `issuer` out. The issuer is then the bare domain, and the SDK
   reads the discovery document below `https://auth.acme.com/api/v1`. See
@@ -2721,7 +2786,11 @@ if not claims.has_scope("tools:read"): ...
 - The checks: the signature (RS256, PS256 or ES256 against the JWKS), the
   `typ` header (`at+jwt`), `iss`, `aud`, `exp` and `nbf` (60 seconds of
   leeway by default), and `sub`. A test token (`token_use: "test"`) is
-  refused. `alg: none` and HMAC algorithms are refused.
+  refused. `alg: none` and HMAC algorithms are refused. An RSA key must have
+  2048 to 8192 bits.
+- A token with a `cnf` claim but no `jkt` raises the code
+  `TOKEN_UNSUPPORTED_BINDING`. It is bound to something that the SDK cannot
+  check, such as a client certificate.
 - `AccessTokenClaims` has `sub`, `scopes`, `has_scope()`, `has_scopes()`,
   `missing_scopes()`, `is_agent`, `agent_id`, `roles`, `capabilities`,
   `has_capability()`, the delegation chain (`act`, `act_chain`, `actor`,
@@ -3178,6 +3247,11 @@ client = LumoAuth(api_key="lmk_…", org_id="acme-corp")
 client.api   # a configured lumoauth_api_client.ApiClient
 ```
 
+`client.api` sends requests only to the origin of the base URL. A redirect to
+another origin raises `LumoAuthNetworkError`, also with an older release of the
+generated client. A path parameter that is `.` or `..` raises
+`LumoAuthValidationError`.
+
 Without the extra, `client.api` raises `LumoAuthConfigError`.
 
 ## Errors
@@ -3268,6 +3342,15 @@ The SDK raises `LumoAuthPermissionDeniedError`. Its `required_scopes` is
 and port) of the request, and at most five times. A redirect to another
 origin raises `LumoAuthNetworkError`, and the SDK sends no second request,
 because the headers and the body of a request can hold a credential.
+
+**Size and time of an answer.** An answer has at most 32 MiB, counted after
+decompression. For discovery documents, key sets and AAuth metadata the limit is
+1 MiB. The timeout covers the whole answer with its body. Otherwise the SDK
+raises `LumoAuthNetworkError`. The answers of `client.api` have no size limit.
+
+**Proxies and `~/.netrc`.** The SDK uses the proxies and the CA bundle that the
+environment names. It never uses an entry of `~/.netrc` or the `auth` of a
+`requests` session in place of its own credential.
 
 **Compatibility with older code.** Earlier releases raised built-in
 exceptions. To keep old `except` clauses working:
@@ -3468,7 +3551,7 @@ LumoAuthAgent(base_url=None, org_id=None, client_id=None, client_secret=None,
 | `authorize_mcp_tool(server_id, tool)` | Asks whether this agent may run a tool on a registered MCP server; returns `AgentMcpToolDecision` |
 | `list_connections()` | The token vault connections that this agent may use (no secrets) |
 | `get_connection_token(connection_id, *, user_id=None)` | A third-party access token from the token vault; returns `ConnectionToken` |
-| `api_request(method, endpoint, *, data=None, json=None, params=None, timeout=30)` | Authenticated request; returns `requests.Response` |
+| `api_request(method, endpoint, *, data=None, json=None, params=None, timeout=30, allowed_origins=None)` | Authenticated request to LumoAuth or to a listed origin; returns `requests.Response` |
 | `register(name, description=None, capabilities=None, jwks_uri=None)` | Creates or updates the agent record |
 | `get_mcp_token(mcp_server_id)` | MCP token bound to the server's https URL, or `None` (deprecated, with a `FutureWarning`) when the exchange fails; DPoP-bound when the agent has `dpop`. Prefer `get_mcp_credential()` |
 | `get_mcp_credential(mcp_server_id)` | The same exchange as an `McpToken` (`token_type`, `expires_in`, `headers(method, url)`); raises on failure |
@@ -3488,7 +3571,7 @@ JITContext(agent, *, delegated_token=None)
 | `request_permission(authorization_details, *, justification=None, ttl=300, wait_for_approval=True, poll_interval=5, poll_timeout=300)` | Requests a permission and, by default, waits for review |
 | `get_token(request_id)` | Returns the JIT token string; raises `LumoAuthApprovalDeniedError` for a request that this context saw end without an approval |
 | `call(jit_token, method, url, *, data=None, timeout=30)` | Calls an API with a JIT token |
-| `call_with_escalation(method, url, *, justification=…, data=None, timeout=30)` | Requests a missing permission on 403 and retries once |
+| `call_with_escalation(method, url, *, allowed_details=None, allow_details=None, allowed_origins=None, justification=None, data=None, timeout=30)` | Requests a missing permission on 403, when `allowed_details` or `allow_details` allows it, and retries once |
 | `evaluate_task(task_id=None, *, result="completed", notes=None)` | Closes a task with an outcome |
 | `complete_task()` | Completes the task and revokes its JIT tokens |
 | `list_pending_requests()` | Reviewer call; needs `jit:approve` |
@@ -3503,9 +3586,9 @@ DelegationChain(agent, *, redirect_uri=None, app_client_id=None, app_client_secr
 |---|---|
 | `get_consent_url(session_id, scopes=None, state=None, *, offline_access=False)` | Builds the consent URL for the application, with PKCE |
 | `handle_consent_callback(session_id, authorization_code, *, state=None)` | Redeems the authorization code as the application |
-| `set_user_token(session_id, access_token)` | Uses a user token that you already hold |
+| `set_user_token(session_id, access_token)` | Uses a user token that you already hold, and removes the delegated token of the session |
 | `exchange(session_id, scopes=None, *, resource=None)` | Returns a delegated token |
-| `request(session_id, method, endpoint, *, data=None, params=None, timeout=30)` | Request with the delegated token |
+| `request(session_id, method, endpoint, *, data=None, params=None, timeout=30, allowed_origins=None)` | Request with the delegated token to LumoAuth or to a listed origin |
 | `delegate_to_sub_agent(session_id, sub_agent_token, scopes=None, *, resource=None)` | Nested delegation |
 | `revoke(session_id)`, `revoke_all()` | Revokes the person's refresh token as the application (`True`), or only forgets the session (`False`) |
 | `active_sessions`, `has_delegation(session_id)` | Session state |
@@ -3555,7 +3638,7 @@ a query string.
 | `AccessTokenClaims` | `sub`, `iss`, `aud`, `exp`, `nbf`, `jti`, `scopes`, `scope`, `has_scope()`, `has_scopes()`, `missing_scopes()`, `is_agent`, `agent_id`, `capabilities`, `has_capability()`, `act`, `act_chain`, `actor`, `is_delegated`, `cnf`, `dpop_thumbprint`, `is_dpop_bound`, `token_use`, `claims`, `header` |
 | `DpopRequest(method, url, proof, scheme="DPoP", nonce=None)` | What the incoming request carried, for the DPoP check |
 | `InMemoryReplayCache`, `ReplayCache` | The default `jti` cache, and the protocol (`check_and_add(key, ttl) -> bool`) for your own |
-| `JwksCache(issuer, *, jwks=None, fetch=None, jwks_uri=None, ttl=3600)` | Discovery plus JWKS cache with one refetch on an unknown `kid` |
+| `JwksCache(issuer, *, jwks=None, fetch=None, jwks_uri=None, ttl=600)` | Discovery plus JWKS cache. `ttl` is at most 600 seconds. An unknown `kid` causes one more read |
 | `verify_jit_token(token, *, issuer=None, org_id=None, custom_domain=None, caller=None, jwks=None, fetch=None, clock_skew=60, now=None)` | Verifies a LumoAuth JIT token; returns `JitTokenClaims` or raises `LumoAuthTokenError` (`JIT_TOKEN_INVALID`, `JIT_TOKEN_NOT_FOR_CALLER`) |
 | `JitTokenVerifier(issuer=None, *, org_id=None, custom_domain=None, jwks=None, fetch=None, clock_skew=60)` | A JIT token verifier with its own JWKS cache; `verify(token, *, caller=None)` |
 | `verify_transaction_token(token, *, issuer=None, custom_domain=None, jwks=None, fetch=None, clock_skew=60, now=None)` | Verifies a transaction token; returns `TransactionTokenClaims` or raises `LumoAuthTokenError` |
@@ -3598,7 +3681,7 @@ a query string.
 |---|---|
 | `lumo_auth_router(*, base_url=None, organization=None, client_id, client_secret=None, callback_path="/auth/callback", scope="openid profile email", post_login_redirect="/", post_logout_redirect="/", custom_domain=None, end_session_on_logout=True, use_par=False, response_mode=None, client_assertion=None, client_attestation=None, request_object_key=None, dpop=None, logout_allowed_origins=(), authorization_details=None)` | Router with `/login`, `/callback` and `/logout`. Pass `base_url` and `organization`, or `custom_domain`. `/logout` ends the LumoAuth session too, unless `end_session_on_logout=False`. `use_par=True` pushes the sign-in parameters first (RFC 9126). `response_mode="query.jwt"` asks for a signed response, which `/callback` verifies. The key options run a FAPI 2.0 sign-in |
 | `LumoAuthFastAPI(base_url=None, organization=None, client_id, client_secret=None, …, end_session_on_logout=True, use_par=False, response_mode=None, client_assertion=None, client_attestation=None, request_object_key=None, dpop=None, logout_allowed_origins=(), authorization_details=None)` | The same options as `lumo_auth_router()`, as an object; `Depends(lumo.access_token)` and `Depends(lumo.api_client)` |
-| `SessionApiClient` | From `Depends(lumo.api_client)`: `request(method, url, **kwargs)` with the user's token (DPoP proof per request, one `use_dpop_nonce` retry), `headers(method, url)`, `token_type` |
+| `SessionApiClient` | From `Depends(lumo.api_client)`: `request(method, url, *, allowed_origins=None, **kwargs)` with the user's token, to LumoAuth or to a listed origin (DPoP proof per request, one `use_dpop_nonce` retry), `headers(method, url)`, `token_type` |
 | `lumo.router()` | Builds the router from the configuration |
 | `lumo.access_token(request)` | Dependency that returns the user's access token, refreshed when it expires in less than 60 seconds; answers 401, and 502 or 503 when LumoAuth gave no result |
 | `lumo.end_session_url(*, id_token_hint=None, post_logout_redirect_uri=None, state=None)` | The end-session URL of the organization |

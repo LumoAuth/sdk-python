@@ -32,7 +32,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol, Tuple
 from urllib.parse import unquote
 
-from lumoauth._http import HttpClient
+from lumoauth._http import MAX_METADATA_BYTES, HttpClient
 from lumoauth._routes import normalize_custom_domain, org_api_base
 from lumoauth._jose import (
     ASYMMETRIC_ALGS,
@@ -46,6 +46,7 @@ from lumoauth.dpop import DPOP_SCHEME, access_token_hash, canonical_htu
 from lumoauth.errors import (
     LumoAuthApiError,
     LumoAuthConfigError,
+    LumoAuthError,
     LumoAuthNetworkError,
     LumoAuthTokenError,
     LumoAuthValidationError,
@@ -85,8 +86,11 @@ def _checked_proof_max_age(value: Any) -> float:
             f"proof_max_age must be a number of seconds above 0 and at most {_PROOF_MAX_AGE_LIMIT}"
         )
     return float(value)
-_DEFAULT_JWKS_TTL = 3600
-_MIN_REFETCH_INTERVAL = 30  # unknown-kid refetch rate limit (seconds)
+
+
+_MAX_JWKS_TTL = 600  # seconds after which the key set is read again, at the latest
+_MAX_JWKS_AGE = 3600  # seconds that keys stay usable when they cannot be read again
+_MIN_REFETCH_INTERVAL = 30  # seconds between reads for an unknown kid, and after a failed read
 
 Fetch = Callable[[str], Any]
 
@@ -301,7 +305,15 @@ class InMemoryReplayCache:
 
 
 class JwksCache:
-    """Fetches and caches an issuer's JWKS, refetching once on an unknown ``kid``.
+    """Reads and keeps the key set of an issuer.
+
+    - The keys are read again after ``ttl`` seconds, at most 600.
+    - An unknown ``kid`` causes one more read, at most once in 30 seconds.
+    - When a read fails, the next one is made after 30 seconds. The keys that
+      are held stay usable until one hour after the last read that worked.
+      After that every check fails with ``TOKEN_KEYS_UNAVAILABLE``.
+    - Concurrent callers share one read. A caller whose key is held does not
+      wait for it.
 
     The discovery document and the key set are read below ``metadata_base``.
     It defaults to the issuer, which is right on the platform host. On a
@@ -316,7 +328,7 @@ class JwksCache:
         jwks: Optional[Mapping[str, Any]] = None,
         fetch: Optional[Fetch] = None,
         jwks_uri: Optional[str] = None,
-        ttl: float = _DEFAULT_JWKS_TTL,
+        ttl: float = _MAX_JWKS_TTL,
         verify_tls: bool = True,
         metadata_base: Optional[str] = None,
     ) -> None:
@@ -325,11 +337,13 @@ class JwksCache:
         self._fetch = fetch
         self._verify_tls = verify_tls
         self._jwks_uri = jwks_uri
-        self._ttl = ttl
+        self._ttl = min(ttl, _MAX_JWKS_TTL)
         self._keys: Dict[str, Dict[str, Any]] = {}
-        self._fetched_at: float = 0.0
+        self._loaded_at: Optional[float] = None  # the last read that worked
+        self._tried_at: Optional[float] = None  # the last read
+        self._failure: Optional[Exception] = None  # why the last read failed
         self._static = jwks is not None
-        self._lock = threading.Lock()
+        self._lock = threading.Lock()  # held during a read
         if jwks is not None:
             self._load(jwks)
 
@@ -340,27 +354,58 @@ class JwksCache:
         return self._jwks_uri
 
     def key_for(self, kid: Optional[str], *, now: Optional[float] = None) -> Dict[str, Any]:
+        if kid is not None and not isinstance(kid, str):
+            raise LumoAuthTokenError("the token's kid is not a string", "TOKEN_MALFORMED")
         current = time.time() if now is None else now
-        with self._lock:
-            if not self._static and (not self._keys or current - self._fetched_at > self._ttl):
-                self._refresh(current)
-            key = self._lookup(kid)
-            if key is None and not self._static and current - self._fetched_at >= _MIN_REFETCH_INTERVAL:
-                self._refresh(current)
-                key = self._lookup(kid)
-        if key is None:
+        key = self._lookup(kid, current)
+        if self._read_is_due(key, current) and self._lock.acquire(blocking=key is None):
+            try:
+                # Another caller may have read the keys while this one waited.
+                key = self._lookup(kid, current)
+                if self._read_is_due(key, current):
+                    self._refresh(current)
+            finally:
+                self._lock.release()
+            key = self._lookup(kid, current)
+        if key is not None:
+            return key
+        failure = self._failure
+        if isinstance(failure, LumoAuthConfigError):
+            raise LumoAuthConfigError(failure.message)
+        if failure is not None:
+            reason = str(failure) if isinstance(failure, LumoAuthError) else type(failure).__name__
             raise LumoAuthTokenError(
-                f"no signing key with kid {kid!r} in the issuer's JWKS", "TOKEN_UNKNOWN_KEY"
-            )
-        return key
+                f"cannot fetch the issuer's signing keys: {reason}", "TOKEN_KEYS_UNAVAILABLE"
+            ) from failure
+        raise LumoAuthTokenError(
+            f"no signing key with kid {kid!r} in the issuer's JWKS", "TOKEN_UNKNOWN_KEY"
+        )
 
     # -- internal ----------------------------------------------------------
 
-    def _lookup(self, kid: Optional[str]) -> Optional[Dict[str, Any]]:
+    @staticmethod
+    def _since(moment: Optional[float], now: float) -> float:
+        """The seconds since *moment*. A caller that waited can be a little behind it."""
+        if moment is None or now < moment - 60:
+            return float("inf")  # never, or the clock was set back
+        return max(0.0, now - moment)
+
+    def _read_is_due(self, key: Optional[Dict[str, Any]], now: float) -> bool:
+        if self._static:
+            return False
+        if self._failure is None and self._since(self._loaded_at, now) > self._ttl:
+            return True
+        wanted = key is None or self._failure is not None
+        return wanted and self._since(self._tried_at, now) >= _MIN_REFETCH_INTERVAL
+
+    def _lookup(self, kid: Optional[str], now: float) -> Optional[Dict[str, Any]]:
+        if not self._static and self._since(self._loaded_at, now) > _MAX_JWKS_AGE:
+            return None
+        keys = self._keys
         if kid is not None:
-            return self._keys.get(kid)
-        if len(self._keys) == 1:
-            return next(iter(self._keys.values()))
+            return keys.get(kid)
+        if len(keys) == 1:
+            return next(iter(keys.values()))
         return None
 
     def _load(self, jwks: Mapping[str, Any]) -> None:
@@ -381,20 +426,24 @@ class JwksCache:
         if self._fetch is not None:
             return self._fetch(url)
         return HttpClient("", timeout=10, verify_tls=self._verify_tls).request(
-            "GET", url, auth=False
+            "GET", url, auth=False, max_bytes=MAX_METADATA_BYTES
         )
 
     def _refresh(self, now: float) -> None:
-        self._fetched_at = now
+        """Read the key set once. A failure is kept, and the old keys stay."""
+        failure: Optional[Exception] = None
         try:
-            if self._jwks_uri is None:
-                self._jwks_uri = self._discover()
-            document = self._get(self._jwks_uri)
-        except (LumoAuthApiError, LumoAuthNetworkError) as exc:
-            raise LumoAuthTokenError(
-                f"cannot fetch the issuer's signing keys: {exc}", "TOKEN_KEYS_UNAVAILABLE"
-            ) from exc
-        self._load(document)
+            uri = self._jwks_uri or self._discover()
+            document = self._get(uri)
+            if not isinstance(document, Mapping) or not isinstance(document.get("keys"), list):
+                raise LumoAuthValidationError("the JWKS document has no 'keys' list")
+            self._load(document)
+            self._jwks_uri = uri
+            self._loaded_at = now
+        except Exception as exc:  # noqa: BLE001 - also what a custom fetch raises
+            failure = exc
+        self._failure = failure
+        self._tried_at = now
 
     def _discover(self) -> str:
         discovery_url = f"{self.metadata_base}/.well-known/openid-configuration"
@@ -459,6 +508,8 @@ class AccessTokenVerifier:
         fetch: ``fetch(url) -> dict`` used for discovery and the JWKS;
             defaults to the SDK's HTTP client.
         jwks_uri: Skip discovery and fetch this URL.
+        jwks_ttl: Seconds after which the keys are read again (default and
+            highest value 600). See :class:`JwksCache`.
         clock_skew: Seconds of leeway on ``exp`` / ``nbf`` and on a proof's
             ``iat`` in the future (default 60). For a proof the leeway is
             at most 60 seconds, also when this value is higher.
@@ -488,7 +539,7 @@ class AccessTokenVerifier:
         require_dpop: bool = False,
         replay_cache: Optional[ReplayCache] = None,
         proof_max_age: float = _DEFAULT_PROOF_MAX_AGE,
-        jwks_ttl: float = _DEFAULT_JWKS_TTL,
+        jwks_ttl: float = _MAX_JWKS_TTL,
         verify_tls: bool = True,
         clock: Callable[[], float] = time.time,
         custom_domain: Optional[str] = None,
@@ -567,7 +618,7 @@ class AccessTokenVerifier:
                 f"token typ must be at+jwt, got {typ!r}", "TOKEN_WRONG_TYPE"
             )
         alg = header.get("alg")
-        if alg not in _TOKEN_ALGS:
+        if not isinstance(alg, str) or alg not in _TOKEN_ALGS:
             raise LumoAuthTokenError(
                 f"token alg {alg!r} is not allowed (RS*/PS*/ES* only)", "TOKEN_BAD_ALG"
             )
@@ -650,7 +701,14 @@ class AccessTokenVerifier:
             else ()
         )
         act = payload.get("act") if isinstance(payload.get("act"), dict) else None
-        cnf = payload.get("cnf") if isinstance(payload.get("cnf"), dict) else None
+        cnf = payload.get("cnf")
+        if cnf is not None and not (isinstance(cnf, dict) and isinstance(cnf.get("jkt"), str) and cnf["jkt"]):
+            # The token is bound to a key in a way that is not checked here,
+            # such as a client certificate. It is not a plain bearer token.
+            raise LumoAuthTokenError(
+                "the token is bound to a key (cnf) without a jkt, and this binding cannot be checked",
+                "TOKEN_UNSUPPORTED_BINDING",
+            )
         iat = payload.get("iat")
         jti = payload.get("jti")
         client_id = payload.get("client_id")
@@ -701,19 +759,23 @@ class AccessTokenVerifier:
         if str(header.get("typ", "")).lower() != "dpop+jwt":
             raise bad("DPoP proof typ must be dpop+jwt")
         alg = header.get("alg")
-        if alg not in ASYMMETRIC_ALGS:
+        if not isinstance(alg, str) or alg not in ASYMMETRIC_ALGS:
             raise bad(f"DPoP proof alg {alg!r} is not allowed")
         jwk = header.get("jwk")
         if not isinstance(jwk, dict):
             raise bad("DPoP proof has no jwk header")
         try:
             thumbprint = jwk_thumbprint(jwk)
+        except LumoAuthValidationError as exc:
+            raise bad(f"DPoP proof key is not usable: {exc.message}") from exc
+        # Before the signature: only the key of the token is worth a check.
+        if thumbprint != claims.dpop_thumbprint:
+            raise bad("the DPoP proof key does not match the token's cnf.jkt", "DPOP_KEY_MISMATCH")
+        try:
             public_key = public_key_from_jwk(jwk)
             valid = verify_signature(public_key, alg, signing_input, signature)
         except LumoAuthValidationError as exc:
             raise bad(f"DPoP proof key is not usable: {exc.message}") from exc
-        if thumbprint != claims.dpop_thumbprint:
-            raise bad("the DPoP proof key does not match the token's cnf.jkt", "DPOP_KEY_MISMATCH")
         if not valid:
             raise bad("the DPoP proof signature is invalid")
 
@@ -932,7 +994,7 @@ class TransactionTokenVerifier:
                 f"token typ must be exactly {TRANSACTION_TOKEN_TYP}", "TOKEN_WRONG_TYPE"
             )
         alg = header.get("alg")
-        if alg not in _TOKEN_ALGS:
+        if not isinstance(alg, str) or alg not in _TOKEN_ALGS:
             raise LumoAuthTokenError(f"token alg {alg!r} is not allowed (RS*/PS*/ES* only)", "TOKEN_BAD_ALG")
         key = self.jwks.key_for(header.get("kid"), now=current)
         AccessTokenVerifier._check_signature(header, key, signing_input, signature)
@@ -1082,17 +1144,22 @@ def _jit_entry_covers(required: Mapping[str, Any], granted: Mapping[str, Any]) -
         return False
     for member in ("actions", "locations"):
         wanted = required.get(member)
-        if isinstance(wanted, list) and wanted:
-            have = granted.get(member)
-            if not isinstance(have, list):
-                return False
-            have_set = {str(v) for v in have}
-            if "*" not in have_set and not all(str(v) in have_set for v in wanted):
-                return False
+        if wanted is None or wanted == []:
+            continue
+        have: Any = granted.get(member)
+        # A malformed value on one side is not covered, whatever the other one holds.
+        if not _is_text_list(wanted) or not _is_text_list(have):
+            return False
+        if "*" not in have and not all(value in have for value in wanted):
+            return False
     req_id = required.get("identifier")
-    if isinstance(req_id, str) and req_id and granted.get("identifier") not in (req_id, "*"):
-        return False
-    return True
+    if req_id is None:
+        return True
+    return isinstance(req_id, str) and bool(req_id) and granted.get("identifier") in (req_id, "*")
+
+
+def _is_text_list(value: Any) -> bool:
+    return isinstance(value, list) and all(isinstance(item, str) and item for item in value)
 
 
 @dataclass(frozen=True)
@@ -1126,11 +1193,11 @@ class JitTokenClaims:
         value (or ``*``), and its ``identifier`` is the same (or ``*``).
         """
         required: Dict[str, Any] = {"type": type}
-        if actions:
-            required["actions"] = list(actions)
-        if locations:
-            required["locations"] = list(locations)
-        if identifier:
+        for name, values in (("actions", actions), ("locations", locations)):
+            if values is not None:
+                # A string is not a list of its characters: it stays, and is not covered.
+                required[name] = list(values) if isinstance(values, (list, tuple, set, frozenset)) else values
+        if identifier is not None:
             required["identifier"] = identifier
         return any(_jit_entry_covers(required, entry) for entry in self.authorization_details)
 

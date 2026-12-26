@@ -475,7 +475,12 @@ def _escalate(jit: JITContext) -> Any:
 
     jit.request_permission = no_wait  # type: ignore[method-assign]
     try:
-        return jit.call_with_escalation("GET", "https://api.example/x")
+        return jit.call_with_escalation(
+            "GET",
+            "https://api.example/x",
+            allowed_origins=["https://api.example"],
+            allowed_details=[{"type": "file_access", "actions": ["read"]}],
+        )
     finally:
         jit.request_permission = original  # type: ignore[method-assign]
 
@@ -485,7 +490,7 @@ def test_jit_escalation_ignores_a_header_that_it_cannot_read(fake_session):
     fake_session.queue(
         FakeResponse(403, {"error": "forbidden"}, headers={"Insufficient-Authorization-Details": "%%%"})
     )
-    answer = jit.call_with_escalation("GET", "https://api.example/x")
+    answer = jit.call_with_escalation("GET", "https://api.example/x", allowed_origins=["https://api.example"])
     assert answer.status_code == 403
     assert len(fake_session.calls) == 1
 

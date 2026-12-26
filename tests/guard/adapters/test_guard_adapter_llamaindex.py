@@ -1358,3 +1358,18 @@ def test_labels_of_guard_tools_reach_a_llamaindex_tool_by_its_metadata_name():
     (plain,) = guard.tools([FunctionTool.from_defaults(remove_customer)])
     output = plain.call(customer_id="c_1")
     assert output.is_error and "did not run" in output.content
+
+
+# ── what an answer means when the agent got more rights meanwhile ───────────
+
+@pytest.mark.parametrize("restarted", [False, True], ids=["same-process", "restarted"])
+def test_a_refused_call_does_not_run_when_the_agent_got_the_capability_meanwhile(restarted):
+    guard, backend, clock = make()
+    harness, events = paused(guard)
+    answer = llamaindex.deny(*requests(events))
+    backend.capabilities.append("tier:external")
+    clock.advance(61)
+    if restarted:
+        harness = resumed(make(backend=backend)[0], harness.stored())
+    events = harness.answer(answer)
+    assert RAN == [] and "did not run" in refusal(results(events)[0])

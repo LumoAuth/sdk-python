@@ -10,13 +10,13 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterator, List, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 
 from lumoauth.capabilities import normalize_capability
 
 from . import contract
 from .environment import Env
-from .paths import resolve_path
+from .paths import clean_path, expand_variables, resolve_path
 from .words import (
     base_risk,
     description_risk,
@@ -29,11 +29,25 @@ from .words import (
 _UNSAFE = re.compile(r"[^a-z0-9_-]")
 #: A capability that a label may name: ``<resource>:<action>``, no wildcard (SPEC §4.1).
 _LABEL_CAPABILITY = re.compile(r"^[a-z0-9_-]+(:[a-z0-9_-]+)+$")
-_URL = re.compile(r"^https?://", re.IGNORECASE)
-#: An address with a scheme other than file: is not a path on this machine.
-_OTHER_SCHEME = re.compile(r"^(?!file:)[a-z][a-z0-9+.-]*://", re.IGNORECASE)
-#: At most this many string values are looked at for paths and addresses (SPEC §4.4).
-MAX_ARGUMENT_STRINGS = 200
+#: What a URL parser takes for a web address, after it removed what it ignores: ``http:/host`` and ``http:host`` too.
+_WEB_ADDRESS = re.compile(r"https?:[\\/]*[^\\/?#\s]", re.IGNORECASE)
+_IGNORED_IN_ADDRESS = re.compile(r"[\t\r\n]")
+_IGNORED_LEAD = "".join(map(chr, range(0x21)))
+#: An address with a scheme other than file: is not listed as a path. On Windows ``c://`` is a drive.
+_OTHER_SCHEME = re.compile(r"(?!file:)[a-z][a-z0-9+.-]+://|[a-z]://(?!/)", re.IGNORECASE)
+_DRIVE = re.compile(r"[A-Za-z]:")
+_CLIMBS = re.compile(r"(?:^|[\\/])\.\.(?:[\\/]|$)")
+#: ``/`` and ``//`` are often a search text. A pattern such as ``/**`` is not.
+_SEARCH_TEXT = re.compile(r"[\\/]*(?:\*(?!\*).*)?", re.DOTALL)
+#: Path arguments that a call writes one entry into (SPEC §5.4).
+_DESTINATIONS = frozenset({"destination", "dest", "dst"})
+_WINDOWS_START = re.compile(r"(?:[a-z]:|\\|~[^\\/]*\\|\.{1,2}\\|%[a-z]+%)", re.IGNORECASE)
+#: At most this many names and string values are looked at for paths and addresses (SPEC §4.4). More need a person.
+MAX_ARGUMENT_STRINGS = 20000
+#: Values below this depth are not looked at. A call that has them needs a person.
+MAX_ARGUMENT_DEPTH = 64
+#: A longer text that does not start like a path is not read as one.
+MAX_RELATIVE_PATH = 4096
 
 
 #: The longest capability of a label, and the longest part before and after its last ``:`` (SPEC §11.3).
@@ -117,6 +131,8 @@ class ToolInfo:
     label: Optional[ToolLabel] = None
     #: The MCP server that the tool comes from, when the adapter knows it.
     server: Optional[str] = None
+    #: The names of the arguments that the schema of the tool declares. They only order the approval text.
+    declared: Tuple[str, ...] = ()
 
 
 @dataclass
@@ -138,10 +154,18 @@ class Classification:
     # Not part of the vectors: what the rules and the approval text need.
     #: Names of the arguments of this call that hold a command or code.
     command_names: Tuple[str, ...] = ()
-    #: Every absolute form of every path (lexical and, when it differs, the real path).
+    #: Every absolute form of every path (SPEC §4.4), such as the lexical one and the real path.
     path_forms: List[str] = field(default_factory=list)
     #: Where the risk came from: label, name, description, annotations or unknown.
     risk_source: str = "unknown"
+    #: Texts that are no path by their form. They count when they name a protected path (SPEC §4.4).
+    other_texts: List[str] = field(default_factory=list)
+    #: The paths of a call that works on everything below them (SPEC §5.4); empty for another call.
+    tree_paths: List[str] = field(default_factory=list)
+    #: Every command or code text that the rules scan (SPEC §5.3).
+    command_texts: List[str] = field(default_factory=list)
+    #: The arguments hold more than the Guard reads.
+    incomplete: bool = False
 
     def as_dict(self) -> Dict[str, Any]:
         return {
@@ -215,34 +239,74 @@ def name_problem(name: Any, server: Optional[str] = None) -> Optional[str]:
     return _part_problem("the tool's name", own)
 
 
-def _walk_strings(value: Any, depth: int = 0) -> Iterator[str]:
-    if depth > 64:
-        return
-    if isinstance(value, str):
-        yield value
-    elif isinstance(value, dict):
-        for item in value.values():
-            yield from _walk_strings(item, depth + 1)
-    elif isinstance(value, (list, tuple)):
-        for item in value:
-            yield from _walk_strings(item, depth + 1)
+def argument_strings(args: Mapping[str, Any]) -> Tuple[List[str], Set[str], bool]:
+    """Every string of the arguments and every member name, in order; the member names; and whether
+    that is all of them (SPEC §4.4)."""
+    texts: List[str] = []
+    names: Set[str] = set()
+
+    def walk(value: Any, depth: int) -> bool:
+        if isinstance(value, str):
+            if len(texts) >= MAX_ARGUMENT_STRINGS:
+                return False
+            texts.append(value)
+            return True
+        if isinstance(value, Mapping):
+            if depth > MAX_ARGUMENT_DEPTH:
+                return False
+            for key, member in value.items():
+                if isinstance(key, str):
+                    names.add(key)
+                    if not walk(key, depth):
+                        return False
+                if not walk(member, depth + 1):
+                    return False
+        elif isinstance(value, (list, tuple, set, frozenset)):
+            return depth <= MAX_ARGUMENT_DEPTH and all(walk(item, depth + 1) for item in value)
+        return True
+
+    return texts, names, walk(args, 0)
 
 
-def _argument_strings(args: Mapping[str, Any]) -> List[str]:
-    out: List[str] = []
-    for count, value in enumerate(_walk_strings(args)):
-        if count >= MAX_ARGUMENT_STRINGS:
-            break
-        out.append(value)
-    return out
-
-
-def _strings(value: Any) -> List[str]:
+def _strings(value: Any, depth: int = 0) -> List[str]:
+    """Every string in a value, at any depth."""
     if isinstance(value, str):
         return [value]
-    if isinstance(value, (list, tuple)):
-        return [v for v in value if isinstance(v, str)]
-    return []
+    if depth > MAX_ARGUMENT_DEPTH:
+        return []
+    if isinstance(value, Mapping):
+        value = value.values()
+    elif not isinstance(value, (list, tuple, set, frozenset)):
+        return []
+    return [text for item in value for text in _strings(item, depth + 1)]
+
+
+def _command_text(value: Any) -> str:
+    """One text for a command that is a string, or a list of words."""
+    return " ".join(_strings(value))
+
+
+def _commands_inside(words: List[str]) -> List[str]:
+    """The words of a command that are a command themselves (``["bash", "-c", "..."]``)."""
+    return [word for word in words if re.search(r"\s", word.strip())]
+
+
+def is_web_address(value: str) -> bool:
+    """Whether a URL parser reads the value as an ``http`` or ``https`` address (SPEC §11.3)."""
+    return _WEB_ADDRESS.match(_IGNORED_IN_ADDRESS.sub("", value).lstrip(_IGNORED_LEAD)) is not None
+
+
+def declared_arguments(schema: Any) -> Tuple[str, ...]:
+    """The names of the arguments that a schema declares: a JSON schema, an object with ``properties``, or the
+    class of a Pydantic model."""
+    try:
+        if isinstance(schema, type):
+            properties = getattr(schema, "model_fields", None)
+        else:
+            properties = schema.get("properties") if isinstance(schema, Mapping) else getattr(schema, "properties", None)
+        return tuple(str(name) for name in properties) if isinstance(properties, Mapping) else ()
+    except Exception:  # a schema that cannot be read changes only the order of the approval text
+        return ()
 
 
 def derive_risk(tool: ToolInfo, mcp_tool: Optional[str]) -> Tuple[str, str]:
@@ -305,7 +369,7 @@ def classify(tool: ToolInfo, args: Any, env: Env) -> Classification:
         capability = f"tool:{sanitize(name)}"
     tier = None if server is not None else contract.tier_capability(risk)
 
-    strings = _argument_strings(args)
+    strings, member_names, complete = argument_strings(args)
     if label.ingests_untrusted is not None:
         ingests = label.ingests_untrusted
     else:
@@ -317,48 +381,87 @@ def classify(tool: ToolInfo, args: Any, env: Env) -> Classification:
     if label.egress is not None:
         egress = label.egress
     else:
-        egress = risk == "read" and any(_URL.match(value) for value in strings)
+        egress = risk == "read" and any(is_web_address(value) for value in strings)
     if label.persists_instructions is not None:
         persists = label.persists_instructions
     else:
         persist_words = contract.sdk_catalog()["persistWords"]
         persists = risk != "read" and any(word in persist_words for word in words)
 
-    paths: List[str] = []
-    forms: List[str] = []
-
-    def add(raw_path: str) -> None:
-        if _OTHER_SCHEME.match(raw_path.strip()):
-            return
-        resolved = resolve_path(raw_path, env)
-        if resolved and resolved[0] not in paths:
-            paths.append(resolved[0])
-        for form in resolved:
-            if form not in forms:
-                forms.append(form)
-
     catalog = contract.sdk_catalog()
+    paths: Dict[str, None] = {}
+    forms: Dict[str, None] = {}
+    tree_paths: Dict[str, None] = {}
+
+    def add(raw_path: str) -> List[str]:
+        text = raw_path.strip()
+        resolved = resolve_path(text, env)
+        if _OTHER_SCHEME.match(text) and not (env.windows and _DRIVE.match(text)):
+            # §4.4: an address is not listed as a path. A program that joins it to a directory opens a relative
+            # path. Without `..` or a link on the way, that path is only the address itself below the working
+            # directory (`https:/host/a.pem`), and protects nothing on this machine.
+            itself = "/" + clean_path(text)
+            forms.update(dict.fromkeys(f for f in resolved if _CLIMBS.search(text) or not f.endswith(itself)))
+            return []
+        paths.update(dict.fromkeys(resolved[:1]))
+        forms.update(dict.fromkeys(resolved))
+        return resolved
+
     # §11.3: the arguments that the label names, else the arguments with a usual path name.
     path_names = label.path_args if label.path_args is not None else tuple(catalog["defaultPathArgs"])
+    named = False
+    into_folder: Set[str] = set()  # the folders that a copy or a move writes into: nothing below them is read
     for arg_name in path_names:
-        for value in _strings(args.get(arg_name)):
-            add(value)
-    # SPEC §4.4: every other value that has the shape of a path is a path too.
+        given = args.get(arg_name)
+        for value in given if isinstance(given, (list, tuple)) else (given,):
+            if not isinstance(value, str):
+                continue
+            named = named or bool(value.strip())
+            resolved = add(value)
+            if arg_name in _DESTINATIONS:
+                into_folder.add(value)
+            else:
+                tree_paths.update(dict.fromkeys(resolved))
+    if not named and label.path_args:
+        # A label with path arguments states where the tool works. Without one of them it works on the
+        # working directory.
+        tree_paths.update(dict.fromkeys(resolve_path(".", env)))
+    # SPEC §4.4: every other text that has the shape of a path is a path too, and so is a member name.
+    other_texts: List[str] = []
     prefixes = tuple(catalog["pathPrefixes"])
-    for value in strings:
-        if value == "~" or value.lower().startswith(prefixes):
-            add(value)
+    for value in dict.fromkeys(strings):
+        plain_name = value.startswith("$") and value in member_names and expand_variables(value, env) == value
+        if ((value == "~" or value.lower().startswith(prefixes)) and not plain_name) or (
+                env.windows and _WINDOWS_START.match(value)):
+            resolved = add(value)
+            if value not in into_folder and not _SEARCH_TEXT.fullmatch(value):
+                tree_paths.update(dict.fromkeys(resolved))
+        elif len(value) <= MAX_RELATIVE_PATH and (value.startswith(".") or "/" in value or "\\" in value):
+            other_texts.append(value)
+    # §5.4: the call works on everything below its paths.
+    tree = risk == "destructive" or any(word in catalog["treeWords"] for word in words)
 
     if label.command_args is not None:
         candidates = label.command_args
     else:
         candidates = tuple(catalog["defaultCommandArgs"])
-    command_names = tuple(n for n in candidates if isinstance(args.get(n), str) and args[n].strip())
-    command = args[command_names[0]] if command_names else None
+    command_names = tuple(n for n in candidates if n in args and _command_text(args[n]).strip())
+    command = _command_text(args[command_names[0]]) if command_names else None
+    command_texts: Dict[str, None] = {}
+    for n in command_names:
+        # §5.3: a list is scanned as one command, and each of its words that is a command itself.
+        command_texts.update(dict.fromkeys([_command_text(args[n]), *_commands_inside(_strings(args[n]))]))
+    if command is not None:
+        for n in catalog["commandTailArgs"]:
+            tail = _strings(args[n]) if n in args and n not in command_names else []
+            if " ".join(tail).strip():
+                command_texts.update(dict.fromkeys([f"{command} {' '.join(tail)}", *_commands_inside(tail)]))
 
     return Classification(
         tool=name, capability=capability, risk=risk, tierCapability=tier,
         ingestsUntrusted=bool(ingests), persistsInstructions=bool(persists), egress=bool(egress),
-        publicResult=bool(label.public_result), paths=paths, command=command, server=server, mcpTool=mcp_tool,
-        hardRule=None, command_names=command_names, path_forms=forms, risk_source=source,
+        publicResult=bool(label.public_result), paths=list(paths), command=command, server=server, mcpTool=mcp_tool,
+        hardRule=None, command_names=command_names, path_forms=list(forms), risk_source=source,
+        other_texts=other_texts, tree_paths=list(tree_paths) if tree else [], command_texts=list(command_texts),
+        incomplete=not complete,
     )

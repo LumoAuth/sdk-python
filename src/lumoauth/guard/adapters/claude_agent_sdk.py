@@ -232,6 +232,13 @@ def _annotations(value: Any) -> Dict[str, Any]:
     return {}
 
 
+def _parameters(schema: Any) -> Any:
+    """The schema of an ``@tool``: a JSON schema, or a mapping from the argument names to their types."""
+    if isinstance(schema, Mapping) and not isinstance(schema.get("properties"), Mapping):
+        return {"properties": schema}
+    return schema
+
+
 def _server_name(name: str) -> str:
     """A server name as Claude Code writes it into a tool name."""
     return re.sub(r"[^a-zA-Z0-9_-]", "_", name)
@@ -619,7 +626,8 @@ def wrap(guard: Any, tool: Any, *, label: Any = None, interrupts: bool = False, 
     state = _state(guard)
     original = tool
     info = guard.describe_tool(original.name, original.description or "",
-                               annotations=_annotations(original.annotations), label=label)
+                               annotations=_annotations(original.annotations), label=label,
+                               parameters=_parameters(original.input_schema))
 
     async def handler(arguments: Any) -> Any:
         ticket = state.take_for_tool(original.name, arguments)
@@ -632,9 +640,10 @@ def wrap(guard: Any, tool: Any, *, label: Any = None, interrupts: bool = False, 
         except GuardError as error:
             return {"content": [{"type": "text", "text": error.for_model()}], "is_error": True}
         try:
-            result = original.handler(ticket.arguments)
-            if inspect.isawaitable(result):
-                result = await result
+            with guard.inside(ticket):
+                result = original.handler(ticket.arguments)
+                if inspect.isawaitable(result):
+                    result = await result
         except BaseException as exc:
             guard.finish(ticket, outcome="failed", error_code=exc.__class__.__name__[:64])
             raise

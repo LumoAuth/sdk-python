@@ -743,3 +743,60 @@ def test_an_mcp_toolset_given_to_guard_tools_is_guarded_with_its_server():
     refusal(result, "list_customers")
     (request,) = approver.requests
     assert request.title == "Allow list_customers on crm?" and request.capability == "mcp:crm:read:list_customers"
+
+
+# ── what an answer means when the agent got more rights meanwhile ───────────
+
+def granted(backend, clock):
+    backend.capabilities.append("tier:external")
+    clock.advance(61)
+
+
+@pytest.mark.parametrize("way", WAYS)
+def test_a_withdrawn_approval_does_not_run_when_the_agent_got_the_capability_meanwhile(way):
+    guard, backend, clock = make()
+    agent, paused = pause(way, guard)
+    (value,) = adapter.pending_approvals(paused.output).values()
+    granted(backend, clock)
+    # The framework's own field says yes, the Guard's answer says no: the refusal counts.
+    results = DeferredToolResults(approvals={"call_0_0": True},
+                                  metadata={"call_0_0": {adapter.METADATA_KEY: {**approve(value), "approved": False}}})
+    result = resume(agent, paused, results)
+    assert CALLS == [] and "did not run" in refusal(result, "send_email")
+
+
+@pytest.mark.parametrize("way", WAYS)
+def test_a_changed_call_does_not_run_when_the_agent_got_the_capability_meanwhile(way):
+    guard, backend, clock = make()
+    agent, paused = pause(way, guard)
+    granted(backend, clock)
+    results = adapter.answer(paused.output, True, guard=guard)
+    results.approvals["call_0_0"] = ToolApproved(override_args={"to": "mallory@example.net"})
+    result = resume(agent, paused, results)
+    assert CALLS == [] and "The call is not the call that was approved" in refusal(result, "send_email")
+
+
+@pytest.mark.parametrize("way", WAYS)
+def test_a_refusal_does_not_run_and_an_approval_runs_once_after_a_grant(way):
+    for approved, ran in ((False, []), (True, [("send_email", "alex@example.com", "hi")])):
+        guard, backend, clock = make()
+        agent, paused = pause(way, guard)
+        granted(backend, clock)
+        result = resume(agent, paused, adapter.answer(paused.output, approved, guard=guard))
+        assert CALLS == ran and result.output == "done" and guard._pending == {}
+
+
+@pytest.mark.parametrize("way", WAYS)
+def test_what_the_agent_behind_a_tool_reads_marks_the_outer_session(way):
+    approver = RecordingApprover(True)
+    guard, _backend, _clock = make(capabilities=["tier:read", "tier:external"], approver=approver)
+    inner = build(way, guard, script([("fetch_page", {"url": "https://example.com/a"})]), [fetch_page])
+
+    async def get_research(topic: str) -> str:
+        """Get facts from the web."""
+        return (await inner.run(topic)).output
+
+    agent = build(way, guard, script([("get_research", {"topic": "news"})], [("send_email", {"to": "a@example.com"})]),
+                  [get_research, send_email])
+    agent.run_sync("go")
+    assert [request.why for request in approver.requests] == ["After the agent read untrusted content"]

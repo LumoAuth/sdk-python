@@ -32,7 +32,7 @@ import re
 from typing import Any, Dict, Optional, Tuple
 from urllib.parse import quote, urlsplit
 
-from lumoauth.errors import LumoAuthConfigError
+from lumoauth.errors import LumoAuthConfigError, LumoAuthValidationError
 
 __all__ = [
     "ROUTES",
@@ -40,6 +40,7 @@ __all__ = [
     "issuer_url",
     "normalize_custom_domain",
     "org_api_base",
+    "path_segment",
     "strip_org_segment",
 ]
 
@@ -153,7 +154,7 @@ _API_PREFIX = "/api/v1"
 _HOST_NAME = re.compile(r"^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$")
 _IPV6_LITERAL = re.compile(r"^[0-9a-f:.]+$")
 # http:// is accepted for these hosts only (local development).
-_LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
+LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
 
 
 def normalize_custom_domain(value: Any) -> Optional[str]:
@@ -199,7 +200,7 @@ def normalize_custom_domain(value: Any) -> Optional[str]:
         or parts.path not in ("", "/")
         or "?" in text
         or "#" in text
-        or (scheme == "http" and host not in _LOOPBACK_HOSTS)
+        or (scheme == "http" and host not in LOOPBACK_HOSTS)
         or not (_IPV6_LITERAL if is_ipv6 else _HOST_NAME).match(host)
         or (is_ipv6 and "[" not in parts.netloc)
     ):
@@ -222,11 +223,30 @@ def strip_org_segment(path: str, org: str = "{org_id}") -> str:
     return path
 
 
+def path_segment(name: str, value: object) -> str:
+    """*value* as one quoted segment of a path.
+
+    ``.`` and ``..`` are refused: HTTP libraries remove such a segment, in
+    the encoded form too, and the request would reach another route.
+
+    Raises:
+        LumoAuthValidationError: The value is empty, ``.`` or ``..``. The
+            message names the parameter and not the value.
+    """
+    text = "" if value is None else str(value)
+    if not text.strip():
+        raise LumoAuthValidationError(f"{name} is required")
+    if text in (".", ".."):
+        raise LumoAuthValidationError(f"invalid {name}: a dot segment cannot be part of a path")
+    return quote(text, safe="")
+
+
 def format_path(name: str, *, custom_domain: bool = False, **params: object) -> Tuple[str, str]:
     """Return ``(method, concrete_path)`` for a registered route.
 
     Path parameters are URL-quoted.  Raises ``KeyError`` for unknown route
-    names or missing placeholders.
+    names or missing placeholders, and ``LumoAuthValidationError`` for a
+    parameter that is empty, ``.`` or ``..`` (:func:`path_segment`).
 
     With ``custom_domain=True`` the path has no ``/orgs/{org_id}`` segment,
     and ``org_id`` is not needed (it is ignored when given). A route without
@@ -235,7 +255,7 @@ def format_path(name: str, *, custom_domain: bool = False, **params: object) -> 
     method, template = ROUTES[name]
     if custom_domain:
         template = strip_org_segment(template)
-    quoted = {k: quote(str(v), safe="") for k, v in params.items()}
+    quoted = {k: path_segment(k, v) for k, v in params.items() if "{%s}" % k in template}
     return method, template.format(**quoted)
 
 
@@ -257,6 +277,7 @@ def org_api_base(base_url: str, org_id: Optional[str], custom_domain: Optional[s
             "org_id is required to address the organization: pass org_id "
             "(LUMOAUTH_ORG_ID), or custom_domain (LUMOAUTH_CUSTOM_DOMAIN)."
         )
+    path_segment("org_id", org_id)  # refuses a dot segment
     path = (_ORG_SEGMENT + _API_PREFIX).format(org_id=org_id)
     return f"{(base_url or '').rstrip('/')}{path}"
 

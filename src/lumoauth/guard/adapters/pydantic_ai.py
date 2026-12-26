@@ -310,6 +310,11 @@ def _forget(guard: Any, call_id: Optional[str]) -> Optional[Tuple[ToolInfo, Any,
         return calls.pop(call_id, None) if calls is not None else None
 
 
+def _is_remembered(guard: Any, call_id: str) -> bool:
+    with _REMEMBERED_LOCK:
+        return call_id in (_REMEMBERED.get(guard) or ())
+
+
 def _record_refusal(guard: Any, call_id: str, value: Mapping[str, Any]) -> str:
     """Tell the Guard that the person refused a pending call. Returns the text for the model."""
     known = _forget(guard, call_id)
@@ -421,6 +426,16 @@ def _answer_of(ctx: Any, pending: Any) -> Any:
     return True if pending.passes >= 1 else None
 
 
+def _given_answer(guard: Any, ctx: Any, call_id: str) -> Any:
+    """What a person answered to the Guard's question for this call, or None when no answer came back."""
+    if getattr(ctx, "tool_call_approved", False) is not True:
+        return None
+    value = _guard_value(getattr(ctx, "tool_call_metadata", None))
+    if value is not None and "approved" in value:
+        return value if value.get("id") == call_id else None
+    return True if _is_remembered(guard, call_id) else None
+
+
 async def _decide(policy: _Policy, info: ToolInfo, plain: Any, ctx: Any) -> Any:
     """The ticket of a call. Raises a GuardError (stop) or ApprovalRequired (pause)."""
     guard = policy.guard
@@ -428,6 +443,12 @@ async def _decide(policy: _Policy, info: ToolInfo, plain: Any, ctx: Any) -> Any:
     call_id = keys.get("call_id")
     if not policy.interrupts or not call_id:
         return await guard.acheck(info, plain, **keys)
+    given = _given_answer(guard, ctx, call_id)
+    if given is not None:
+        # The answer for this call is read before the call is decided: a refusal stays a refusal, and a
+        # changed call stays a changed call, when the agent got the capability meanwhile.
+        _forget(guard, call_id)
+        return await _in_thread(guard.resolve, given, info, plain, returned=True, **keys)
     try:
         ticket = await _in_thread(guard.begin, info, plain, **keys)
     except ApprovalPending as waiting:
@@ -462,7 +483,8 @@ async def _guarded_call(policy: _Policy, info: ToolInfo, tool_args: Any, ctx: An
     arguments = ticket.arguments if typed is None else typed
     token = _ACTIVE.set(_Active(guard, ticket, ctx))
     try:
-        result = await execute(arguments)
+        with guard.inside(ticket):
+            result = await execute(arguments)
     except BaseException as exc:
         guard.finish(ticket, outcome="failed", error_code=exc.__class__.__name__[:64])
         raise
@@ -539,6 +561,7 @@ def _toolset_tool_info(policy: _Policy, name: str, tool: Any) -> ToolInfo:
         annotations=_annotations(getattr(definition, "annotations", None), wire),
         label=policy.labels.get(name),
         server=policy.server or _mcp_server(tool),
+        parameters=getattr(definition, "parameters_json_schema", None),
     )
 
 
@@ -565,7 +588,7 @@ def _wrap_tool(guard: Any, tool: Any, label: Any, options: Dict[str, Any]) -> An
     schema = tool.function_schema
     info = guard.describe_tool(
         tool.name, tool.description or "", annotations=_annotations(getattr(tool, "annotations", None)),
-        label=label, server=policy.server,
+        label=label, server=policy.server, parameters=getattr(schema, "json_schema", None),
     )
 
     async def call(args_dict: Dict[str, Any], ctx: Any) -> Any:
