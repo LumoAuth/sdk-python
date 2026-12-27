@@ -468,18 +468,41 @@ class JITContext:
     # Admin / oversight helpers
     # =========================================================================
 
+    def _reviewer_bearer(self, user_token: str | None, call: str) -> str | None:
+        """The credential of a reviewer call, or ``None`` for the token of the wrapped object.
+
+        LumoAuth answers 401 to an agent, JIT or delegated token on these
+        routes, so the context never sends the agent's credential there.
+        """
+        if user_token is not None:
+            return require_token(user_token, "user_token")
+        from lumoauth.agent import LumoAuthAgent
+
+        if self._delegated_token or isinstance(self._agent, LumoAuthAgent):
+            raise LumoAuthConfigError(
+                f"{call} is a call for a reviewer, and LumoAuth does not accept the agent's credential for it. "
+                "Pass user_token: the access token of a user who holds jit.approve, with the scope jit:approve."
+            )
+        return None
+
     @_in_trace
-    def list_pending_requests(self) -> list[dict[str, Any]]:
-        """List all pending HITL approval requests for the current task.
+    def list_pending_requests(self, *, user_token: str | None = None) -> list[dict[str, Any]]:
+        """List the permission requests of the organization that wait for a reviewer.
+
+        Args:
+            user_token: The access token of the reviewer: a user who holds
+                the ``jit.approve`` permission, with the ``jit:approve``
+                scope. Needed whenever the context wraps an agent.
 
         Returns:
             List of pending request dicts, each with ``request_id``,
             ``status``, ``risk_level``, ``authorization_details``, etc.
 
         Raises:
+            LumoAuthConfigError: Without ``user_token``, before any request.
             LumoAuthApiError: If the request fails.
         """
-        pending = self._resource.pending()
+        pending = self._resource.pending(user_token=self._reviewer_bearer(user_token, "list_pending_requests()"))
         logger.info("Listed %d pending JIT requests", len(pending))
         return pending
 
@@ -488,34 +511,40 @@ class JITContext:
         self,
         task_id: str | None = None,
         *,
+        user_token: str | None = None,
         result: str = "completed",
         notes: str | None = None,
     ) -> dict[str, Any]:
-        """Evaluate and close a task with an outcome.
+        """Run the risk evaluation of a task now, as a reviewer.
 
-        Allows supervisors or orchestrators to mark a task as
-        ``"completed"``, ``"failed"``, or ``"cancelled"`` and attach audit
-        notes.  Uses the current task if *task_id* is omitted.
+        LumoAuth suspends the task and revokes its tokens when a risk rule
+        applies. The call does not close the task and records no outcome: an
+        agent ends its own task with :meth:`complete_task`.
 
         Args:
             task_id: Task to evaluate.  Defaults to ``self.task_id``.
-            result: Outcome label — ``"completed"``, ``"failed"``, or
-                ``"cancelled"``.
-            notes: Human-readable notes attached to the audit record.
+            user_token: The access token of the reviewer: a user who holds
+                the ``jit.approve`` permission, with the ``jit:approve``
+                scope. Needed whenever the context wraps an agent.
+            result: Has no effect. LumoAuth does not read it.
+            notes: Has no effect. LumoAuth does not read it.
 
         Returns:
-            Server response dict.
+            The result of the evaluation. ``action`` is ``"continue"``,
+            ``"suspended"`` or ``"none"``.
 
         Raises:
-            LumoAuthConfigError: If no task is active.
+            LumoAuthConfigError: If no task is active, or without
+                ``user_token``, before any request.
             LumoAuthApiError: If the request fails.
         """
         tid = task_id or self.task_id
         if not tid:
             raise LumoAuthConfigError("No active task — call create_task() first.")
 
-        data = self._resource.evaluate_task(tid, result=result, notes=notes)
-        logger.info("Task %s evaluated as '%s'", tid, result)
+        bearer = self._reviewer_bearer(user_token, "evaluate_task()")
+        data = self._resource.evaluate_task(tid, result=result, notes=notes, user_token=bearer)
+        logger.info("Task %s evaluated", tid)
         return data
 
     @_in_trace

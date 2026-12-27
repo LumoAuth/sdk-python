@@ -220,14 +220,15 @@ class AAuthClient:
         Builds the standard ``Signature-Input`` / ``Signature`` headers per the
         AAuth profile the server enforces: the covered components are exactly
         ``@method @authority @path signature-key content-digest content-type
-        authorization`` with both ``created`` (within ±60 s) and a fresh
+        authorization``, plus ``@query`` after ``@path`` if and only if the
+        URL has a query string, with both ``created`` (within ±60 s) and a fresh
         ``nonce`` (≥ 12 bytes of entropy). The Ed25519 signature is base64url
         encoded. The agent's credential travels in ``Agent-Auth`` as
         ``agent_token=<JWT>`` — not inside the signature and not in the body.
 
-        The server requires ``@query`` to be covered when the URL has a query
-        string. This method does not cover it, so sign only URLs without a
-        query string. ``@authority`` is taken from the URL as written: the
+        Send the request to exactly the *url* that you sign: ``@query`` is
+        the ``?`` and the query string as they are written there.
+        ``@authority`` is taken from the URL as written too: the
         server compares it with the lower-cased host, without the port when
         the port is the default of the scheme.
 
@@ -251,6 +252,7 @@ class AAuthClient:
         parsed = urlsplit(url)
         authority = parsed.netloc
         path = parsed.path or "/"
+        query = f"?{parsed.query}" if parsed.query else ""
 
         body_bytes = body if body is not None else b""
         # Content-Digest uses STANDARD base64 (the server base64-decodes it).
@@ -264,13 +266,16 @@ class AAuthClient:
             "@method": method.upper(),
             "@authority": authority,
             "@path": path,
+            "@query": query,
             "signature-key": signature_key,
             "content-digest": content_digest,
             "content-type": content_type,
             "authorization": authorization,
         }
-        lines = [f'"{c}": {values[c]}' for c in self._COVERED]
-        covered_list = " ".join(f'"{c}"' for c in self._COVERED)
+        # @query is covered if and only if the target has a query string.
+        covered = [c for c in values if c != "@query" or query]
+        lines = [f'"{c}": {values[c]}' for c in covered]
+        covered_list = " ".join(f'"{c}"' for c in covered)
         # The @signature-params line carries ONLY created + nonce.
         params = f'({covered_list});created={created};nonce="{nonce}"'
         lines.append(f'"@signature-params": {params}')

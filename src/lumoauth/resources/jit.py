@@ -137,13 +137,21 @@ class JitResource:
         *,
         result: str = "completed",
         notes: Optional[str] = None,
+        user_token: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Close a task with an outcome (``completed``/``failed``/``cancelled``)."""
+        """Run the risk evaluation of a task now.
+
+        This is a reviewer call: it needs a user access token with the
+        ``jit:approve`` scope (*user_token*, or the client's own token).
+        LumoAuth suspends the task when a risk rule applies, and answers the
+        ``action``: ``continue``, ``suspended`` or ``none``. The call does not
+        close the task. LumoAuth does not read *result* and *notes*.
+        """
         body: Dict[str, Any] = {"result": result}
         if notes:
             body["notes"] = notes
         return self._http.call(
-            "jit.task.evaluate", path_params={"task_id": task_id}, json=body
+            "jit.task.evaluate", path_params={"task_id": task_id}, json=body, bearer=user_token
         )
 
     # ── Permission requests (RFC 9396) ────────────────────────────────
@@ -285,13 +293,13 @@ class JitResource:
             response = self._http.call("jit.redeem", json=body, raw=True)
         return JitRedemption.from_response(self._http, response)
 
-    def pending(self) -> List[Dict[str, Any]]:
+    def pending(self, *, user_token: Optional[str] = None) -> List[Dict[str, Any]]:
         """List pending HITL approval requests.
 
-        This is a reviewer call: it needs a browser session or a user access
-        token with the ``jit:approve`` scope.
+        This is a reviewer call: it needs a user access token with the
+        ``jit:approve`` scope (*user_token*, or the client's own token).
         """
-        body = self._http.call("jit.pending")
+        body = self._http.call("jit.pending", bearer=user_token)
         if isinstance(body, dict):
             # Server answers {pending_requests, count, data, pagination};
             # ``data`` is the standard list envelope, ``pending_requests``

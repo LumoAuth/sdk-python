@@ -10,7 +10,7 @@ import pytest
 pytest.importorskip("cryptography", reason="DPoP proofs need cryptography")
 
 from conftest import FakeResponse, FakeSession  # noqa: E402
-from lumoauth import DelegationChain, JITContext, LumoAuthAgent  # noqa: E402
+from lumoauth import DelegationChain, JITContext, LumoAuthAgent, LumoAuthConfigError  # noqa: E402
 from lumoauth._jose import b64url_encode, split_jws  # noqa: E402
 from lumoauth.dpop import DpopProofSigner, access_token_hash  # noqa: E402
 
@@ -93,3 +93,25 @@ def test_delegation_chain_carries_a_proof_but_not_for_a_sub_agent(agent, fake_se
     chain.delegate_to_sub_agent("s1", "sub-agent-token")
     assert fake_session.last[2]["data"]["actor_token"] == "sub-agent-token"
     assert "DPoP" not in (fake_session.last[2]["headers"] or {})
+
+
+def test_a_reviewer_call_goes_out_with_the_token_of_the_reviewer(agent, fake_session):
+    """LumoAuth answers 401 to the agent's own token there, so the context never sends it."""
+    jit = JITContext(agent)
+    jit.task_id = "task_1"
+    calls = len(fake_session.calls)
+    for refused in (jit.list_pending_requests, jit.evaluate_task):
+        with pytest.raises(LumoAuthConfigError, match="user_token"):
+            refused()
+    assert len(fake_session.calls) == calls, "no request is made with the agent's credential"
+
+    fake_session.queue(FakeResponse(200, {"data": [{"request_id": "jr_1"}], "count": 1}))
+    assert jit.list_pending_requests(user_token="reviewer-token") == [{"request_id": "jr_1"}]
+    headers = fake_session.last[2]["headers"]
+    assert headers["Authorization"] == "Bearer reviewer-token" and "DPoP" not in headers
+
+    fake_session.queue(FakeResponse(200, {"action": "continue"}))
+    assert jit.evaluate_task(user_token="reviewer-token") == {"action": "continue"}
+    assert fake_session.last[1].endswith("/orgs/acme/api/v1/jit/task/task_1/evaluate")
+    assert fake_session.last[2]["headers"]["Authorization"] == "Bearer reviewer-token"
+    assert jit.task_id == "task_1", "the evaluation does not end the task"

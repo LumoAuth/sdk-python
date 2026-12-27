@@ -7,6 +7,7 @@ is skipped when the contract is not checked out next to ``sdk-python``
 
 from __future__ import annotations
 
+import inspect
 from typing import Any, Callable, Dict, List
 
 import pytest
@@ -200,6 +201,21 @@ def test_the_errors_of_require_carry_the_last_result(fake_session):
         assert result.status == status
         assert result.approved is False
         assert result.token == by_name[name]["create"]["body"]["approval_token"]
+
+
+@pytest.mark.parametrize("expires_in, waited", [(None, 125), (300, 305), (30, 65)])
+def test_the_default_wait_outlasts_the_request(expires_in, waited, fake_session):
+    clock = Clock()
+    fake_session.queue(FakeResponse(201, {"approval_token": "apt_x", "status": "pending"}))
+    fake_session.queue(*[FakeResponse(200, {"status": "pending"}) for _ in range(waited)])
+    result = _client().approvals.request_and_wait(
+        task_id="t", reason="r", expires_in=expires_in, poll_interval_s=1, sleep=clock.sleep, clock=clock
+    )
+    assert result.status == "pending"
+    assert clock.now == waited
+    # The function of the agent has no default of its own.
+    for function in (require_approval, request_approval_and_wait):
+        assert inspect.signature(function).parameters["timeout_s"].default is None
 
 
 def test_the_message_of_an_unknown_status_names_it(fake_session):

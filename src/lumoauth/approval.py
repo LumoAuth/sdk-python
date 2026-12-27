@@ -238,7 +238,7 @@ def require_approval(
     redeem: bool = True,
     on_created: Optional[Callable[[Dict[str, Any]], None]] = None,
     poll_interval_s: float = 1.5,
-    timeout_s: float = 90.0,
+    timeout_s: Optional[float] = None,
     sleep: Optional[Callable[[float], None]] = None,
     clock: Optional[Callable[[], float]] = None,
 ) -> ApprovalResult:
@@ -253,7 +253,8 @@ def require_approval(
 
     Without ``on_behalf_of``, LumoAuth asks the owner of the agent.
     ``authorization_details`` states the action as facts, and ``expires_in``
-    is the number of seconds that the request stays open.
+    is the number of seconds that the request stays open. Without
+    ``timeout_s``, the wait lasts 5 seconds longer than that.
 
     ``call`` is the one call that the approval is for, as
     ``{"name": ..., "arguments": {...}}``. The SDK sends its digest, and the
@@ -303,7 +304,7 @@ def request_approval_and_wait(
     call: Optional[Dict[str, Any]] = None,
     on_created: Optional[Callable[[Dict[str, Any]], None]] = None,
     poll_interval_s: float = 1.5,
-    timeout_s: float = 90.0,
+    timeout_s: Optional[float] = None,
     sleep: Optional[Callable[[float], None]] = None,
     clock: Optional[Callable[[], float]] = None,
 ) -> ApprovalResult:

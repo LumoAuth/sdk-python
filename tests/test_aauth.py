@@ -19,6 +19,8 @@ pytest.importorskip(
     reason="AAuth tests need the 'cryptography' package (pip install -e '.[dev]')",
 )
 
+from conftest import load_vector  # noqa: E402
+
 from lumoauth.aauth import AAuthClient  # noqa: E402
 
 BASE_URL = "https://auth.example.com"
@@ -54,6 +56,45 @@ def _sent_body(post_mock: mock.Mock) -> dict:
 def _sent_headers(post_mock: mock.Mock) -> dict:
     _, kwargs = post_mock.call_args
     return kwargs["headers"]
+
+
+# =============================================================================
+# sign_request — the RFC 9421 vector of the SDK contract
+# =============================================================================
+
+
+def _signed(url: str) -> dict:
+    """The vector's request to *url*, with the vector's key, time and nonce."""
+    vector = load_vector("aauth-rfc9421.json")
+    request = vector["request"]
+    signer = AAuthClient(
+        agent_identifier="https://my-agent.example.com",
+        private_key_pem=vector["private_key_pem"],
+        base_url=BASE_URL,
+        org_id=ORG_ID,
+    )
+    with mock.patch("lumoauth.aauth.time.time", return_value=request["created"]), mock.patch(
+        "lumoauth.aauth.os.urandom", return_value=bytes(range(16))
+    ):
+        return signer.sign_request(
+            request["method"], url, body=request["body"].encode(), agent_token=request["agent_token"]
+        )
+
+
+def test_sign_request_reproduces_the_vector() -> None:
+    vector = load_vector("aauth-rfc9421.json")
+    headers = _signed(vector["request"]["url"])
+    assert headers["Signature-Input"] == vector["expected"]["signature_input"]
+    assert headers["Signature"] == vector["expected"]["signature"]
+    # An empty query is no query.
+    assert _signed(vector["request"]["url"] + "?") == headers
+
+
+def test_sign_request_covers_the_query_of_the_url() -> None:
+    expected = load_vector("aauth-rfc9421.json")["with_query"]
+    headers = _signed(expected["url"])
+    assert headers["Signature-Input"] == expected["signature_input"]
+    assert headers["Signature"] == expected["signature"]
 
 
 # =============================================================================

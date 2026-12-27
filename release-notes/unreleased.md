@@ -3,6 +3,23 @@
 These changes are in the repository and not yet in a published version. They move
 into the notes of the next release.
 
+## Changes since version 3.0.0
+
+The sections after this one are part of version 3.0.0.
+
+- **Approvals: the default wait lasts longer than the request stays open.** This holds for `approvals.require()`, `request_and_wait()`, `require_approval()` and
+  `request_approval_and_wait()`. The wait is
+  now the `expires_in` of the request plus 5 seconds, and 125 seconds without one. It was 90
+  seconds, so an approval in the last 30 seconds of a default request was never read. A time
+  that you set yourself does not change.
+- **`AAuthClient.sign_request()` covers the query string.** The signature of a request whose URL has a
+  query left out `@query`, and a server that follows the AAuth profile refused it. The signature
+  of a URL without a query is the same as before.
+- **`JITContext.list_pending_requests()` and `evaluate_task()` take `user_token`**, the access token of a
+  reviewer with `jit:approve`. Without it they raise `LumoAuthConfigError` and send nothing: they sent
+  the credential of the agent, and LumoAuth always answered `401`. `jit.pending()` and
+  `jit.evaluate_task()` of the client take `user_token` too.
+
 ## Breaking changes
 
 The next release is a major version. Each change below has one migration line.

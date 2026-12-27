@@ -1806,7 +1806,6 @@ require_approval(
     call={"name": "send_wire", "arguments": arguments},
     on_behalf_of="ada@acme.com",
     impact="high",                       # "low", "medium" (default), "high" or "critical"
-    timeout_s=90,
 )
 send_wire(**arguments)                   # runs only after an approval
 ```
@@ -2170,14 +2169,17 @@ tasks as one chain. `jit.parent_task_id` holds the parent that LumoAuth
 recorded. `client.jit.create_task(parent_task_id=...)` takes the same argument.
 
 **Without the context manager.** Call `jit.create_task(...)`, and call
-`jit.complete_task()` in a `finally` block. To close a task with a specific
-outcome, call `jit.evaluate_task(result="failed", notes="…")`. The outcome is
-`completed`, `failed` or `cancelled`.
+`jit.complete_task()` in a `finally` block.
 
-**Reviewing requests.** `jit.list_pending_requests()` and
-`client.jit.pending()` list the requests that are pending review by a person. They are
-reviewer calls. They need a browser session or a user access token with the
-`jit:approve` scope. An agent's own token cannot call them. Each item in the
+**Reviewing requests.** `jit.list_pending_requests(user_token=...)` and
+`client.jit.pending()` list the requests that are pending review by a person.
+`jit.evaluate_task(task_id, user_token=...)` runs the risk evaluation of a task
+now: LumoAuth suspends the task when a risk rule applies, and the `action` of
+the answer is `continue`, `suspended` or `none`. It does not close the task.
+These are reviewer calls. They need the access token of a user who holds
+`jit.approve`, with the `jit:approve` scope. LumoAuth does not accept an
+agent's own token for them, so without `user_token` the calls of an agent's
+context raise `LumoAuthConfigError` before any request. Each item in the
 list is one request, read from the `data` field of the response.
 
 **Redeem a grant before the action.** A valid JIT token shows that the action
@@ -3461,9 +3463,9 @@ needs `authz:check`. Passing both raises `LumoAuthValidationError`.
 | `create(*, task_id, reason, on_behalf_of=None, impact="medium", meta=None, authorization_details=None, expires_in=None)` | Creates a request; the result contains `approval_token`, `delivery`, `approval_url` and `max_uses`, or the status `email_fallback_sent` and no token. Without `on_behalf_of`, LumoAuth asks the owner of the agent |
 | `get_status(token)` | The current status `dict`, with `max_uses`, `uses_remaining` and `redeemable_until` when LumoAuth answers them |
 | `redeem(token, *, call=None, call_sha256=None, amount=None, currency=None)` | Redeems one use right before the action; returns `ApprovalRedemption` only for 200 with `redeemed: true`, raises in every other case, and is never repeated by the SDK. `require()` makes this call by itself |
-| `wait(token, *, poll_interval_s=1.5, timeout_s=90.0)` | Polls until the status is no longer `pending` |
-| `require(*, task_id, reason, on_behalf_of=None, impact="medium", meta=None, authorization_details=None, expires_in=None, call=None, redeem=True, on_created=None, poll_interval_s=1.5, timeout_s=90.0)` | Creates the request, waits and redeems one use; returns an `ApprovalResult` with `redemption` only for an approval, and raises for every other outcome (see [Human approvals](#human-approvals)). `call` binds the approval to one call, and `redeem=False` switches the redemption off |
-| `request_and_wait(*, task_id, reason, on_behalf_of=None, impact="medium", meta=None, authorization_details=None, expires_in=None, call=None, on_created=None, poll_interval_s=1.5, timeout_s=90.0)` | Creates the request and waits; returns the outcome (`approved`, `denied`, `expired` or `pending`) as an `ApprovalResult`. Check `approved`. It never redeems |
+| `wait(token, *, poll_interval_s=1.5, timeout_s=None)` | Polls until the status is no longer `pending`, for 125 seconds by default |
+| `require(*, task_id, reason, on_behalf_of=None, impact="medium", meta=None, authorization_details=None, expires_in=None, call=None, redeem=True, on_created=None, poll_interval_s=1.5, timeout_s=None)` | Creates the request, waits and redeems one use; returns an `ApprovalResult` with `redemption` only for an approval, and raises for every other outcome (see [Human approvals](#human-approvals)). `call` binds the approval to one call, and `redeem=False` switches the redemption off |
+| `request_and_wait(*, task_id, reason, on_behalf_of=None, impact="medium", meta=None, authorization_details=None, expires_in=None, call=None, on_created=None, poll_interval_s=1.5, timeout_s=None)` | Creates the request and waits; returns the outcome (`approved`, `denied`, `expired` or `pending`) as an `ApprovalResult`. Check `approved`. It never redeems |
 
 #### `client.jit`
 
@@ -3471,7 +3473,7 @@ needs `authz:check`. Passing both raises `LumoAuthValidationError`.
 |---|---|
 | `create_task(*, name=None, task_type=None, on_behalf_of=None, parent_task_id=None)` | Creates a task; `parent_task_id` names the task that it is a part of |
 | `complete_task(task_id)` | Completes a task and revokes its JIT tokens |
-| `evaluate_task(task_id, *, result="completed", notes=None)` | Closes a task with an outcome |
+| `evaluate_task(task_id, *, user_token=None)` | Reviewer call; runs the risk evaluation of a task, and does not close it |
 | `request(task_id, authorization_details, *, justification=None, ttl=300)` | Requests a permission; `ttl` is capped at 900 |
 | `get_status(request_id)` | The status of a request |
 | `get_token(request_id)` | The token response for an approved request |
@@ -3572,9 +3574,9 @@ JITContext(agent, *, delegated_token=None)
 | `get_token(request_id)` | Returns the JIT token string; raises `LumoAuthApprovalDeniedError` for a request that this context saw end without an approval |
 | `call(jit_token, method, url, *, data=None, timeout=30)` | Calls an API with a JIT token |
 | `call_with_escalation(method, url, *, allowed_details=None, allow_details=None, allowed_origins=None, justification=None, data=None, timeout=30)` | Requests a missing permission on 403, when `allowed_details` or `allow_details` allows it, and retries once |
-| `evaluate_task(task_id=None, *, result="completed", notes=None)` | Closes a task with an outcome |
+| `evaluate_task(task_id=None, *, user_token=None)` | Reviewer call; runs the risk evaluation of a task, and does not close it |
 | `complete_task()` | Completes the task and revokes its JIT tokens |
-| `list_pending_requests()` | Reviewer call; needs `jit:approve` |
+| `list_pending_requests(*, user_token=None)` | Reviewer call; needs the token of a user with `jit:approve` |
 
 ### `DelegationChain`
 
@@ -3663,8 +3665,8 @@ a query string.
 | Name | What it does |
 |---|---|
 | `require_capability(capability)` | Decorator for `LumoAuthAgent` methods; raises `PermissionError` when the capability is missing |
-| `require_approval(agent, *, task_id, reason, on_behalf_of=None, impact="medium", meta=None, authorization_details=None, expires_in=None, call=None, redeem=True, on_created=None, poll_interval_s=1.5, timeout_s=90)` | Asks a person, waits and redeems one use; returns an `ApprovalResult` only for an approval, and raises for every other outcome |
-| `request_approval_and_wait(agent, *, task_id, reason, on_behalf_of=None, impact="medium", meta=None, authorization_details=None, expires_in=None, call=None, on_created=None, poll_interval_s=1.5, timeout_s=90)` | Asks a person and waits; returns the outcome as an `ApprovalResult` whose `approved` you check. It never redeems |
+| `require_approval(agent, *, task_id, reason, on_behalf_of=None, impact="medium", meta=None, authorization_details=None, expires_in=None, call=None, redeem=True, on_created=None, poll_interval_s=1.5, timeout_s=None)` | Asks a person, waits and redeems one use; returns an `ApprovalResult` only for an approval, and raises for every other outcome |
+| `request_approval_and_wait(agent, *, task_id, reason, on_behalf_of=None, impact="medium", meta=None, authorization_details=None, expires_in=None, call=None, on_created=None, poll_interval_s=1.5, timeout_s=None)` | Asks a person and waits; returns the outcome as an `ApprovalResult` whose `approved` you check. It never redeems |
 | `call_digest(name, arguments=None)` | The digest of one exact call (`call_sha256`): lower-case hex SHA-256 of the RFC 8785 text of `{"arguments": …, "name": …}` |
 | `ToolCallReceipt(tool, decision, server_id=None, outcome=None, duration_ms=None, arguments_sha256=None, audit_id=None, occurred_at=<now>, error_code=None, action_id=None, task_id=None, traceparent=None)` | One tool call for `report_tool_calls()`; `ToolCallReceipt.for_call(tool, decision, *, arguments=None, **fields)` stores the digest of the arguments; `to_json()` |
 | `arguments_sha256(arguments)` | The hex SHA-256 digest of the canonical JSON of a tool call's arguments |

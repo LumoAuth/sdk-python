@@ -40,6 +40,19 @@ _DETAILS_HINT = (
 _KNOWN_STATUSES = ("approved", "denied", "expired", "pending")
 
 
+#: How long a request without ``expires_in`` stays open, and the shortest life
+#: that LumoAuth gives a request (seconds).
+_DEFAULT_EXPIRES_IN_S = 120
+_MIN_EXPIRES_IN_S = 60
+#: The wait outlasts the request by this much, so that an answer in the last
+#: second, or the expiry, is still read.
+_EXPIRY_MARGIN_S = 5.0
+
+
+def _default_timeout_s(expires_in: Optional[int]) -> float:
+    return max(expires_in or _DEFAULT_EXPIRES_IN_S, _MIN_EXPIRES_IN_S) + _EXPIRY_MARGIN_S
+
+
 def _text(value: Any) -> Optional[str]:
     return value if isinstance(value, str) and value else None
 
@@ -243,11 +256,12 @@ class ApprovalsResource:
         token: str,
         *,
         poll_interval_s: float = 1.5,
-        timeout_s: float = 90.0,
+        timeout_s: Optional[float] = None,
         sleep: Optional[Callable[[float], None]] = None,
         clock: Optional[Callable[[], float]] = None,
     ) -> Dict[str, Any]:
-        """Poll until the approval resolves or *timeout_s* elapses.
+        """Poll until the approval resolves or *timeout_s* elapses (default: 125 seconds,
+        5 more than a request without ``expires_in`` stays open).
 
         Returns the last status dict (``status`` stays ``"pending"`` on
         timeout). This call returns a value for every status, so check
@@ -268,10 +282,13 @@ class ApprovalsResource:
         self,
         token: str,
         poll_interval_s: float,
-        timeout_s: float,
+        timeout_s: Optional[float],
         sleep: Optional[Callable[[float], None]],
         clock: Optional[Callable[[], float]],
+        expires_in: Optional[int] = None,
     ) -> Dict[str, Any]:
+        if timeout_s is None:
+            timeout_s = _default_timeout_s(expires_in)
         now = clock or time.monotonic
         deadline = now() + timeout_s
         last: Dict[str, Any] = {"status": "pending"}
@@ -296,7 +313,7 @@ class ApprovalsResource:
         authorization_details: Optional[Mapping[str, Any]],
         expires_in: Optional[int],
         poll_interval_s: float,
-        timeout_s: float,
+        timeout_s: Optional[float],
         sleep: Optional[Callable[[float], None]],
         clock: Optional[Callable[[], float]],
         on_created: Optional[Callable[[Dict[str, Any]], None]] = None,
@@ -321,7 +338,8 @@ class ApprovalsResource:
             raise LumoAuthValidationError("unexpected approval response: no approval_token")
         if on_created is not None:
             on_created(dict(created))
-        return self._poll(token, poll_interval_s, timeout_s, sleep, clock), token, created
+        last = self._poll(token, poll_interval_s, timeout_s, sleep, clock, expires_in)
+        return last, token, created
 
     def request_and_wait(
         self,
@@ -336,7 +354,7 @@ class ApprovalsResource:
         call: Optional[Dict[str, Any]] = None,
         on_created: Optional[Callable[[Dict[str, Any]], None]] = None,
         poll_interval_s: float = 1.5,
-        timeout_s: float = 90.0,
+        timeout_s: Optional[float] = None,
         sleep: Optional[Callable[[float], None]] = None,
         clock: Optional[Callable[[], float]] = None,
     ) -> ApprovalResult:
@@ -399,7 +417,7 @@ class ApprovalsResource:
         redeem: bool = True,
         on_created: Optional[Callable[[Dict[str, Any]], None]] = None,
         poll_interval_s: float = 1.5,
-        timeout_s: float = 90.0,
+        timeout_s: Optional[float] = None,
         sleep: Optional[Callable[[float], None]] = None,
         clock: Optional[Callable[[], float]] = None,
     ) -> ApprovalResult:
@@ -450,7 +468,10 @@ class ApprovalsResource:
                 before the wait starts. Use it to show ``approval_url``, the
                 page where the person answers.
             poll_interval_s: Seconds between two status calls.
-            timeout_s: Seconds to wait for the answer.
+            timeout_s: Seconds to wait for the answer. By default the wait
+                lasts 5 seconds longer than the request stays open:
+                ``expires_in`` (at least 60) and 5 seconds, or 125 seconds
+                without ``expires_in``.
             sleep, clock: Replace ``time.sleep`` and ``time.monotonic`` (tests).
 
         Raises:
