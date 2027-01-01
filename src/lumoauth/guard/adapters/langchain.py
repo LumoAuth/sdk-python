@@ -1,5 +1,8 @@
 """The Guard for LangChain tools and LangGraph (``langchain-core``, ``langgraph``, ``langchain``).
 
+Support level: supported. The tests of this adapter run in the CI of the SDK,
+and the reference application ``examples/starters/langgraph-agent`` uses it.
+
 ``wrap(guard, tool)``
     What ``guard_tools([...])`` calls for a :class:`langchain_core.tools.BaseTool`
     (a ``StructuredTool``, a function with ``@tool``, a tool of

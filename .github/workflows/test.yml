@@ -1,0 +1,68 @@
+# Runs the test suite on every push and every pull request, on each Python version that
+# pyproject.toml names as supported.
+#
+# The workflow holds no secret and asks for no permission beyond reading the repository, so a
+# pull request from a fork runs it with the same rights.
+name: Test
+
+# Branches only: a release tag has the test job of release.yml.
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+permissions: {}
+
+# bash -eo pipefail: a failing command inside a pipe fails the step.
+defaults:
+  run:
+    shell: bash
+
+# A newer commit on the same branch or pull request ends the older run.
+concurrency:
+  group: test-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test on Python ${{ matrix.python-version }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # The versions of the classifiers in pyproject.toml (requires-python is >=3.9).
+        python-version: ['3.10', '3.11', '3.12', '3.13']
+        extras: ['aauth,fastapi,langgraph,dev']
+        include:
+          # LangChain 1 and LangGraph 1 need Python 3.10, so the langgraph extra cannot be
+          # installed on Python 3.9. The test module of that adapter skips there.
+          - python-version: '3.9'
+            extras: 'aauth,fastapi,dev'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      # The install line of the test job in release.yml. The drift and contract suites skip
+      # here: they need server/openapi.json and sdk-contract, which are private. The release
+      # tool runs them before it creates the tag.
+      - name: Install the package and the test dependencies
+        env:
+          EXTRAS: ${{ matrix.extras }}
+        run: |
+          python -m venv "$RUNNER_TEMP/test"
+          "$RUNNER_TEMP/test/bin/pip" install --quiet -e ".[$EXTRAS]" httpx
+      # The langgraph extra is here for the Guard adapter for LangChain and LangGraph, the
+      # supported adapter. Its test module skips when the two packages are absent, so this
+      # import fails the job before a skip can hide that.
+      - name: Check that LangChain and LangGraph are installed
+        if: contains(matrix.extras, 'langgraph')
+        run: |
+          "$RUNNER_TEMP/test/bin/python" -c 'import langchain_core, langgraph'
+      - name: Run the tests
+        run: |
+          "$RUNNER_TEMP/test/bin/python" -m pytest -p no:cacheprovider -q -rs

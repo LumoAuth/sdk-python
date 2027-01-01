@@ -123,10 +123,14 @@ jobs:
           python-version: '3.12'
       # The drift and contract suites skip here: they need server/openapi.json and sdk-contract,
       # which are private. The release tool runs them before it creates the tag.
+      # The langgraph extra is here for the Guard adapter for LangChain and LangGraph, the
+      # supported adapter. Its test module skips when the two packages are absent, so the
+      # import on the third line fails the job before a skip can hide that.
       - name: Run the tests
         run: |
           python -m venv "$RUNNER_TEMP/test"
-          "$RUNNER_TEMP/test/bin/pip" install --quiet -e '.[aauth,fastapi,dev]' httpx
+          "$RUNNER_TEMP/test/bin/pip" install --quiet -e '.[aauth,fastapi,langgraph,dev]' httpx
+          "$RUNNER_TEMP/test/bin/python" -c 'import langchain_core, langgraph'
           "$RUNNER_TEMP/test/bin/python" -m pytest -p no:cacheprovider -q -rs
 
   publish:

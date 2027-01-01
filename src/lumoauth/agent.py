@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, 
 import requests
 
 from lumoauth import enrollment as _enrollment
-from lumoauth._credentials import checked_client_secret
+from lumoauth._credentials import checked_client_secret, require_token
 from lumoauth._decisions import is_allowed_answer
 from lumoauth._env import env, env_flag
 from lumoauth._http import refuse_api_key_agent, check_destination, same_origin
@@ -33,11 +33,13 @@ from lumoauth.resources.approvals import ApprovalsResource
 from lumoauth.resources.auth import (
     ACCESS_TOKEN_TYPE,
     CIBA_GRANT,
+    JWT_TOKEN_TYPE,
     SLOW_DOWN_STEP,
     BackchannelAuthorization,
     TransactionToken,
     UserAuthorization,
     UserAuthorizationPending,
+    UserToken,
     WorkloadGrant,
 )
 from lumoauth.resources.delegation import DelegationResource
@@ -137,6 +139,34 @@ def _user_authorization_form(
 
 def _exists(path: str) -> bool:
     return os.path.lexists(path)
+
+
+#: A compact JWT: three parts of base64url characters, joined by two dots.
+_COMPACT_JWT = re.compile(r"^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$")
+
+
+def _scope_list(scope: Any) -> Optional[List[str]]:
+    """The scopes of one token request. A string names its space-separated parts."""
+    if scope is None:
+        return None
+    if isinstance(scope, str):
+        return [value for value in scope.split(" ") if value] or None
+    if isinstance(scope, (list, tuple)) and all(isinstance(value, str) for value in scope):
+        return [value for value in scope if value] or None
+    raise LumoAuthValidationError("scope must be one space-separated string, or a list of strings")
+
+
+def _one_resource(resource: Any) -> Optional[str]:
+    """The one resource of a token request (RFC 8707), or ``None``."""
+    if resource is None:
+        return None
+    if isinstance(resource, (list, tuple)):
+        if len(resource) != 1:
+            raise LumoAuthValidationError("resource is one value: a token for a user is for one API")
+        resource = resource[0]
+    if not isinstance(resource, str) or not resource.strip():
+        raise LumoAuthValidationError("resource is empty or not a string. Leave it out when there is none.")
+    return resource
 
 
 class LumoAuthAgent:
@@ -1219,6 +1249,120 @@ class LumoAuthAgent:
             client_assertion=self.client_assertion if signed else None,
             client_auth_method="client_secret_post",
             dpop=self.dpop,
+        )
+
+    # =========================================================================
+    # Users from your identity provider
+    # =========================================================================
+
+    def token_for_user(
+        self,
+        subject_token: str,
+        *,
+        scope: Union[str, Sequence[str], None] = None,
+        resource: str | None = None,
+    ) -> UserToken:
+        """Get a LumoAuth token to act for a user of an outside identity provider.
+
+        Your users sign in at the identity provider that you already have.
+        An administrator registers that issuer for the organization (the
+        feature "Users from your identity provider") and names the agents
+        that may use it. The agent then exchanges the user's token of that
+        issuer for a LumoAuth access token (RFC 8693)::
+
+            token = agent.token_for_user(
+                outside_jwt,                         # the user's token of your identity provider
+                scope=["invoices:read"],
+                resource="https://api.example.com",
+            )
+            requests.get(url, headers=token.headers("GET", url))
+
+        The agent signs in first when it holds no token. It authenticates
+        the exchange with its own access token, as
+        :meth:`lumoauth.DelegationChain.exchange` does. When that token is
+        bound to a DPoP key, the request carries a proof and the new token
+        is bound to the same key.
+
+        The new token names the LumoAuth account of the external user as
+        ``sub`` and this agent as ``act``. Its claim ``subject_origin`` holds
+        the issuer and the subject of the outside token (see
+        :attr:`lumoauth.AccessTokenClaims.subject_origin`). LumoAuth matches
+        an external user by issuer and subject only, never by email address.
+
+        The SDK keeps neither token. Each call is one exchange.
+
+        Args:
+            subject_token: The user's token of the outside identity provider,
+                a JWT. It is sent unchanged.
+            scope: The scopes that the new token should carry, as a list or
+                as one string with spaces. Without it LumoAuth chooses from
+                what the issuer's registration allows.
+            resource: The one API that the token is for, as an absolute URI
+                (RFC 8707).
+
+        Returns:
+            :class:`lumoauth.UserToken` with ``access_token``,
+            ``token_type``, ``expires_in``, ``scope`` and
+            ``issued_token_type``.
+
+        Raises:
+            LumoAuthValidationError: A *subject_token* that is empty or not a
+                JWT (three parts, joined by dots), a *scope* that is not
+                text, or more than one *resource*. No request is sent. Also
+                for an answer without an access token.
+            LumoAuthConfigError: The agent has an API key. Such an agent has
+                no access token to exchange, and the key is never sent in
+                its place.
+            LumoAuthApiError: LumoAuth refused the exchange, or the agent
+                could not sign in. ``code`` is the OAuth error, the message
+                is its ``error_description``, and ``body["error_uri"]`` is
+                the address of the page that explains it.
+        """
+        refuse_api_key_agent(self, "token_for_user()")
+        outside_token = require_token(subject_token, "subject_token")
+        if not _COMPACT_JWT.match(outside_token):
+            # The form only. LumoAuth decodes the token and checks its signature.
+            raise LumoAuthValidationError(
+                "subject_token is not a JWT: the token that your identity provider issued for the user "
+                "has three parts, joined by dots."
+            )
+        scopes = _scope_list(scope)
+        target = _one_resource(resource)
+        self.ensure_authenticated()
+        actor_token = self._access_token
+        if not actor_token:
+            raise LumoAuthConfigError("The agent holds no access token after the sign-in.")
+        # A DPoP-bound agent token is accepted only with a proof of its key.
+        bound = self.dpop if self._token_type.lower() == "dpop" else None
+        logger.info("Exchanging the token of an outside identity provider (resource=%s)", target or "none")
+        answer = self._client.delegation.exchange(
+            outside_token,
+            actor_token,
+            scopes=scopes,
+            resource=target,
+            dpop=bound,
+            subject_token_type=JWT_TOKEN_TYPE,
+        )
+        access_token = answer.get("access_token") if isinstance(answer, dict) else None
+        if not isinstance(access_token, str) or not access_token:
+            raise LumoAuthValidationError("unexpected answer to the token exchange: no access_token")
+        token_type = str(answer.get("token_type") or ("DPoP" if bound else "Bearer"))
+        expires_in = answer.get("expires_in")
+        granted = answer.get("scope")
+        issued = answer.get("issued_token_type")
+        logger.info("The exchange for a user succeeded (token_type=%s, expires_in=%s)", token_type, expires_in)
+        return UserToken(
+            access_token=access_token,
+            token_type=token_type,
+            expires_in=(
+                int(expires_in)
+                if isinstance(expires_in, (int, float)) and not isinstance(expires_in, bool)
+                else None
+            ),
+            scope=granted if isinstance(granted, str) else None,
+            issued_token_type=issued if isinstance(issued, str) else None,
+            resource=target,
+            dpop=bound if token_type.lower() == "dpop" else None,
         )
 
     # =========================================================================

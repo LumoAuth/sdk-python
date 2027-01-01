@@ -62,6 +62,7 @@ __all__ = [
     "JwksCache",
     "ReplayCache",
     "org_id_from_issuer",
+    "SubjectOrigin",
     "TransactionTokenClaims",
     "TransactionTokenVerifier",
     "verify_access_token",
@@ -101,6 +102,30 @@ logger = logging.getLogger("lumoauth.verify")
 
 
 @dataclass(frozen=True)
+class SubjectOrigin:
+    """Where an external user comes from: the claim ``subject_origin``.
+
+    A token that an agent got with
+    :meth:`lumoauth.LumoAuthAgent.token_for_user` carries it. ``iss`` is the
+    issuer of the outside identity provider and ``sub`` the user's subject
+    there. The token's own ``sub`` is the LumoAuth id of that user.
+    """
+
+    iss: str
+    sub: str
+
+
+def _subject_origin(value: Any) -> Optional[SubjectOrigin]:
+    """The typed claim, or ``None`` for a missing claim and for any other shape."""
+    if not isinstance(value, dict):
+        return None
+    iss, sub = value.get("iss"), value.get("sub")
+    if isinstance(iss, str) and iss and isinstance(sub, str) and sub:
+        return SubjectOrigin(iss=iss, sub=sub)
+    return None
+
+
+@dataclass(frozen=True)
 class AccessTokenClaims:
     """The verified claims of a LumoAuth access token."""
 
@@ -123,6 +148,10 @@ class AccessTokenClaims:
     #: The verified token itself, for a call that the API makes as the caller.
     #: It is not part of ``repr``.
     token: str = field(default="", repr=False, compare=False)
+    #: For a user of an outside identity provider: the issuer and the subject
+    #: of the outside token (claim ``subject_origin``). ``None`` for every
+    #: other token, and for a claim of another shape.
+    subject_origin: Optional[SubjectOrigin] = None
 
     # ── scopes ─────────────────────────────────────────────────────────
 
@@ -186,6 +215,11 @@ class AccessTokenClaims:
     def actor(self) -> Optional[str]:
         """The ``sub`` of the immediate actor, if the token is delegated."""
         return self.act.get("sub") if isinstance(self.act, dict) else None
+
+    @property
+    def is_external_user(self) -> bool:
+        """``True`` when ``sub`` is a user of an outside identity provider."""
+        return self.subject_origin is not None
 
     # ── DPoP ───────────────────────────────────────────────────────────
 
@@ -730,6 +764,7 @@ class AccessTokenVerifier:
             token_use=token_use if isinstance(token_use, str) else None,
             claims=dict(payload),
             header=dict(header),
+            subject_origin=_subject_origin(payload.get("subject_origin")),
         )
 
     def _check_dpop(

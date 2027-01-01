@@ -1,5 +1,11 @@
 """The Guard for CrewAI (``crewai`` 1.15.16 or later).
 
+Support level: experimental. The tests of this adapter run only where its
+framework is installed. The CI of the SDK does not install it, and no
+reference application uses this adapter. Its interface can change in a minor
+version of ``lumoauth``. The supported adapter is
+:mod:`lumoauth.guard.adapters.langchain`.
+
 Two ways in. Use both for a crew: wrap your own tools, and install the hooks
 for every other tool call.
 

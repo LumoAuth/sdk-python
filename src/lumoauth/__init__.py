@@ -122,6 +122,7 @@ from lumoauth.resources.auth import (
     TransactionToken,
     UserAuthorization,
     UserAuthorizationPending,
+    UserToken,
     WorkloadGrant,
 )
 from lumoauth.receipts import ToolCallReceipt, arguments_sha256
@@ -143,6 +144,7 @@ from lumoauth.verify import (
     DpopRequest,
     JitTokenClaims,
     JitTokenVerifier,
+    SubjectOrigin,
     TransactionTokenClaims,
     TransactionTokenVerifier,
     verify_access_token,
@@ -174,6 +176,9 @@ __all__ = [
     # Agent CIBA
     "UserAuthorization",
     "UserAuthorizationPending",
+    # Users from your identity provider
+    "UserToken",
+    "SubjectOrigin",
     # Transaction tokens
     "TRANSACTION_TOKEN_TYPE",
     "TRANSACTION_TOKEN_TYP",

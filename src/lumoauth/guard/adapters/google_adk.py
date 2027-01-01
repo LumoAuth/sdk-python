@@ -1,5 +1,11 @@
 """LumoAuth Guard for Google ADK, the Agent Development Kit (``google-adk``, import name ``google.adk``).
 
+Support level: experimental. The tests of this adapter run only where its
+framework is installed. The CI of the SDK does not install it, and no
+reference application uses this adapter. Its interface can change in a minor
+version of ``lumoauth``. The supported adapter is
+:mod:`lumoauth.guard.adapters.langchain`.
+
 Built and tested against ``google-adk`` 2.17.1. The tests also pass on 1.16.0,
 1.40.0 and 2.0.0; ``wrap`` refuses a release before 1.16.0.
 

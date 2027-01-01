@@ -51,6 +51,7 @@ __all__ = [
     "TransactionToken",
     "UserAuthorization",
     "UserAuthorizationPending",
+    "UserToken",
 ]
 
 DEVICE_CODE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
@@ -373,6 +374,49 @@ class TransactionToken:
     token: str = field(repr=False)
     expires_in: Optional[int] = None
     issued_token_type: str = TRANSACTION_TOKEN_TYPE
+
+
+@dataclass(frozen=True)
+class UserToken:
+    """Answer of :meth:`lumoauth.LumoAuthAgent.token_for_user`.
+
+    ``access_token`` is a LumoAuth access token for a user of an outside
+    identity provider, with the agent as the actor. It is not part of
+    ``repr``. ``token_type`` is ``"Bearer"`` or ``"DPoP"``. For a DPoP-bound
+    token ``dpop`` is the signer that holds the key, and :meth:`headers`
+    builds the ``Authorization`` and ``DPoP`` headers of each request.
+    ``resource`` is the API that the token was asked for, or ``None``.
+    """
+
+    access_token: str = field(repr=False)
+    token_type: str = "Bearer"
+    expires_in: Optional[int] = None
+    scope: Optional[str] = None
+    issued_token_type: Optional[str] = None
+    resource: Optional[str] = None
+    dpop: Optional["DpopProofSigner"] = field(default=None, repr=False, compare=False)
+
+    @property
+    def scopes(self) -> Tuple[str, ...]:
+        """The granted scopes, in the order of the answer."""
+        return tuple(self.scope.split()) if self.scope else ()
+
+    @property
+    def is_dpop(self) -> bool:
+        return self.token_type.lower() == "dpop"
+
+    def headers(self, method: str, url: str) -> Dict[str, str]:
+        """Request headers for the API that the token is for.
+
+        A Bearer token gives ``Authorization: Bearer …``. A DPoP token gives
+        ``Authorization: DPoP …`` plus a new ``DPoP`` proof for *method* and
+        *url*. Call it once per request: a proof is for one request only.
+        """
+        if self.is_dpop:
+            if self.dpop is None:
+                raise LumoAuthConfigError("this token is DPoP-bound but no DPoP signer is attached")
+            return self.dpop.headers(method, url, self.access_token)
+        return {"Authorization": f"Bearer {self.access_token}"}
 
 
 @dataclass(frozen=True)

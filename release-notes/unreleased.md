@@ -7,6 +7,22 @@ into the notes of the next release.
 
 The sections after this one are part of version 3.0.0.
 
+- **`LumoAuthAgent.token_for_user()`: an agent acts for a user of your identity provider.** The
+  call exchanges the user's token of an outside issuer, which the organization registered, for a
+  LumoAuth access token (RFC 8693). The agent authenticates with its own access token, as in the
+  on-behalf-of exchange. The result is a `UserToken` with `access_token`, `token_type`,
+  `expires_in`, `scope`, `issued_token_type` and `headers(method, url)`. See "Act for a user of
+  your identity provider" in the README.
+- **`AccessTokenClaims.subject_origin`.** A verified token for such a user has the claim
+  `subject_origin` as a `SubjectOrigin` with `iss` and `sub`: the issuer and the subject at your
+  identity provider. `is_external_user` is `True` for it. Every other token has `None`.
+- **`client.delegation.exchange()` takes `subject_token_type`.** The default is the type of a
+  LumoAuth access token, as before.
+- **Guard adapters have two support levels.** The adapter for LangChain and LangGraph is the
+  supported one: its tests run in CI before every release, and the reference application
+  `examples/starters/langgraph-agent` uses it. The adapters for the Claude Agent SDK, CrewAI,
+  Google ADK, LlamaIndex, the OpenAI Agents SDK and Pydantic AI are experimental. Their code did
+  not change.
 - **Approvals: the default wait lasts longer than the request stays open.** This holds for `approvals.require()`, `request_and_wait()`, `require_approval()` and
   `request_approval_and_wait()`. The wait is
   now the `expires_in` of the request plus 5 seconds, and 125 seconds without one. It was 90
@@ -19,6 +35,11 @@ The sections after this one are part of version 3.0.0.
   reviewer with `jit:approve`. Without it they raise `LumoAuthConfigError` and send nothing: they sent
   the credential of the agent, and LumoAuth always answered `401`. `jit.pending()` and
   `jit.evaluate_task()` of the client take `user_token` too.
+- **A `LICENSE` file.** The repository and the source distribution now hold the text of the Apache
+  License 2.0, the license that `pyproject.toml` and the README name. The license did not change.
+- **The tests run on every push.** The workflow `.github/workflows/test.yml` runs the suite for every
+  push and every pull request, on Python 3.9, 3.10, 3.11, 3.12 and 3.13. On Python 3.9 it installs
+  no `langgraph` extra, because LangChain 1 and LangGraph 1 need Python 3.10.
 
 ## Breaking changes
 

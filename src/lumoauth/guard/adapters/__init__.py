@@ -13,6 +13,12 @@ Every adapter module has the same two functions:
 
 ``lumoauth.guard.guard_tools`` and ``Guard.tools`` find the adapter of each
 tool with :func:`find`.
+
+Two support levels. ``langchain`` (LangChain and LangGraph) is the supported
+adapter: its tests run in the CI of the SDK, and the reference application
+``examples/starters/langgraph-agent`` uses it. The other six adapters are
+experimental: their tests run only where the framework is installed, and
+their interface can change in a minor version.
 """
 
 from __future__ import annotations

@@ -52,6 +52,7 @@ if client.permissions.check("document.edit"):
   - [Human approvals](#human-approvals)
   - [Just-in-Time permissions](#just-in-time-permissions)
   - [Delegation and token exchange](#delegation-and-token-exchange)
+  - [Act for a user of your identity provider](#act-for-a-user-of-your-identity-provider)
   - [MCP tokens](#mcp-tokens)
   - [Workload Authorization Grant: tokens at another authorization server](#workload-authorization-grant-tokens-at-another-authorization-server)
   - [Transaction tokens: carry the user and the purpose through a call chain](#transaction-tokens-carry-the-user-and-the-purpose-through-a-call-chain)
@@ -1696,19 +1697,32 @@ from lumoauth.guard import guard_tools
 tools = guard_tools([get_weather, send_email, delete_customer])
 ```
 
-`guard_tools` takes plain functions and the tools of a supported framework.
-The framework is imported only when one of its tools is in the list.
+`guard_tools` takes plain functions and the tools of a framework that has an
+adapter. The framework is imported only when one of its tools is in the list.
 
-| Framework | Install | Tested from |
-|---|---|---|
-| LangGraph and LangChain | `pip install "lumoauth[langgraph]"` | `langchain-core` 1.0, `langgraph` 1.0 |
-| OpenAI Agents SDK | `pip install "lumoauth[openai-agents]"` | `openai-agents` 0.25.0 |
-| Pydantic AI | `pip install "lumoauth[pydantic-ai]"` | `pydantic-ai-slim` 2.16 |
-| CrewAI | `pip install "lumoauth[crewai]"` | `crewai` 1.15.16 |
-| Claude Agent SDK | `pip install "lumoauth[claude-agent-sdk]"` | `claude-agent-sdk` 0.2.177 |
-| Google ADK | `pip install "lumoauth[google-adk]"` | `google-adk` 1.16.0 |
-| LlamaIndex | `pip install "lumoauth[llamaindex]"` | `llama-index-core` 0.14.7, `llama-index-workflows` 2.22.2 |
-| Plain functions | `pip install "lumoauth[guard]"` | |
+| Framework | Support | Install | Tested from |
+|---|---|---|---|
+| LangGraph and LangChain | Supported | `pip install "lumoauth[langgraph]"` | `langchain-core` 1.0, `langgraph` 1.0 |
+| OpenAI Agents SDK | Experimental | `pip install "lumoauth[openai-agents]"` | `openai-agents` 0.25.0 |
+| Pydantic AI | Experimental | `pip install "lumoauth[pydantic-ai]"` | `pydantic-ai-slim` 2.16 |
+| CrewAI | Experimental | `pip install "lumoauth[crewai]"` | `crewai` 1.15.16 |
+| Claude Agent SDK | Experimental | `pip install "lumoauth[claude-agent-sdk]"` | `claude-agent-sdk` 0.2.177 |
+| Google ADK | Experimental | `pip install "lumoauth[google-adk]"` | `google-adk` 1.16.0 |
+| LlamaIndex | Experimental | `pip install "lumoauth[llamaindex]"` | `llama-index-core` 0.14.7, `llama-index-workflows` 2.22.2 |
+| Plain functions | Supported | `pip install "lumoauth[guard]"` | |
+
+**Supported** means that the tests of the adapter run in CI before every
+release, and that a reference application uses it. For LangGraph and LangChain that
+application is the
+[LangGraph agent starter](https://examples.lumoauth.dev/starters/langgraph-agent/).
+It shows one tool call that is allowed, one that is blocked and one that asks
+a person.
+
+**Experimental** means that the adapter has tests in this repository, which
+run only where its framework is installed. CI does not install these
+frameworks, and no reference application uses the adapter. Its interface can
+change in a minor version. Test it with the version of the framework that you
+use before you rely on it.
 
 What you get:
 
@@ -2363,6 +2377,121 @@ tokens = client.auth.token_exchange(
     client_id="client_…",
     client_secret="…",
 )
+```
+
+### Act for a user of your identity provider
+
+Your users sign in at the identity provider that you already have. LumoAuth
+can accept a token of that provider as proof of the user that an agent acts
+for. The feature is called "Users from your identity provider". The user needs
+no LumoAuth sign-in and gives no second consent.
+
+An administrator registers the issuer for the organization first. The
+registration holds the exact issuer string, the issuer's keys, at least one
+accepted audience and the agents that may use the issuer. It also holds the
+scopes that a token for such a user may carry at most.
+
+The agent then exchanges the user's token for a LumoAuth access token:
+
+```python
+import requests
+from lumoauth import LumoAuthAgent
+
+agent = LumoAuthAgent()
+
+token = agent.token_for_user(
+    outside_jwt,                       # the user's token of your identity provider
+    scope=["invoices:read"],
+    resource="https://api.acme.com",
+)
+
+url = "https://api.acme.com/invoices"
+response = requests.get(url, headers=token.headers("GET", url), timeout=30)
+```
+
+`scope` and `resource` are optional. `scope` is a list, or one string with
+spaces. `resource` is the one API that the token is for
+([RFC 8707](https://www.rfc-editor.org/rfc/rfc8707)).
+
+The call is one token exchange
+([RFC 8693](https://www.rfc-editor.org/rfc/rfc8693)) at the token endpoint of
+the organization. The agent signs in first when it holds no token. The form
+has these members:
+
+| Member | Value |
+|---|---|
+| `grant_type` | `urn:ietf:params:oauth:grant-type:token-exchange` |
+| `subject_token` | The user's token of your identity provider, unchanged |
+| `subject_token_type` | `urn:ietf:params:oauth:token-type:jwt` |
+| `actor_token` | The agent's own access token, which authenticates the agent |
+| `actor_token_type` | `urn:ietf:params:oauth:token-type:access_token` |
+| `scope` | Only when you pass `scope`: the values joined with one space |
+| `resource` | Only when you pass `resource` |
+
+When the agent's token is bound to a DPoP key, the request carries a proof of
+that key. LumoAuth then binds the new token to the same key.
+
+The result is a `UserToken`:
+
+| Member | What it holds |
+|---|---|
+| `access_token` | The LumoAuth access token for the user. It is left out of `repr` |
+| `token_type` | `Bearer` or `DPoP` |
+| `expires_in` | The lifetime in seconds, or `None` when the answer names none |
+| `scope`, `scopes` | The granted scopes as one string, and as a tuple |
+| `issued_token_type` | The RFC 8693 type of the issued token |
+| `resource` | The `resource` that you passed, or `None` |
+| `headers(method, url)` | The `Authorization` header of one request, with a new `DPoP` proof for a bound token |
+
+The SDK keeps neither token. Each call is one exchange, so call it again when
+the token expires.
+
+**What the token says.** Its `sub` is the LumoAuth id of the external user,
+and its `act` is the agent. The claim `subject_origin` holds the issuer and
+the subject of the token of your identity provider. LumoAuth matches an
+external user by issuer and subject only, never by email address. Such an
+account cannot sign in to LumoAuth, and it can hold no administrator access.
+
+An API that verifies the token reads the claim as a typed value:
+
+```python
+from lumoauth import verify_access_token
+
+claims = verify_access_token(
+    bearer_token,
+    issuer="https://app.lumoauth.dev/orgs/acme-corp/api/v1",
+    resource="https://api.acme.com",
+)
+
+claims.sub                  # the LumoAuth id of the external user
+claims.actor                # "agent_agt_…": the agent that acts
+if claims.subject_origin:   # None for a user who signed in to LumoAuth itself
+    claims.subject_origin.iss    # the issuer of your identity provider
+    claims.subject_origin.sub    # the user's id at your identity provider
+```
+
+`claims.is_external_user` is `True` when the claim is present. A
+`subject_origin` claim that is not an object with the two strings `iss` and
+`sub` gives `None`.
+
+**When the call fails.** Three kinds of input are refused before any request,
+with `LumoAuthValidationError`: a `subject_token` that is empty or not a JWT
+(three parts, joined by dots), a `scope` that is not text, and more than one
+`resource`. The SDK checks only the form of the token. LumoAuth checks its
+signature, its issuer and its audience. An agent with an API key raises
+`LumoAuthConfigError`, because it has no access token to exchange. When
+LumoAuth refuses the exchange, the SDK raises `LumoAuthApiError` or one of its
+subclasses:
+
+```python
+from lumoauth import LumoAuthApiError
+
+try:
+    token = agent.token_for_user(outside_jwt, resource="https://api.acme.com")
+except LumoAuthApiError as err:
+    err.code                     # the OAuth error, such as "invalid_grant"
+    err.message                  # the error_description of LumoAuth
+    err.body.get("error_uri")    # the page that explains the refusal
 ```
 
 ### MCP tokens
@@ -3487,7 +3616,7 @@ needs `authz:check`. Passing both raises `LumoAuthValidationError`.
 | `consent_url(*, client_id, redirect_uri, scopes=None, state=None, code_challenge=None)` | Consent URL for an application's `client_id`; with `code_challenge` it carries PKCE S256 (and no `prompt` / `access_type`), without it `prompt=consent` and `access_type=offline` |
 | `exchange_code(code, redirect_uri, *, client_id, client_secret=None, code_verifier=None)` | Redeems the consent code as the application |
 | `refresh_user_token(refresh_token, *, client_id, client_secret=None)` | Refreshes the user's token |
-| `exchange(subject_token, actor_token, scopes=None, *, resource=None)` | Creates a delegated token |
+| `exchange(subject_token, actor_token, scopes=None, *, resource=None, dpop=None, subject_token_type=ACCESS_TOKEN_TYPE)` | Creates a delegated token. `subject_token_type` is `JWT_TOKEN_TYPE` for the token of an outside identity provider |
 | `revoke(token, *, token_type_hint="refresh_token", client_id=None, client_secret=None)` | Revokes a delegation |
 | `parse_actor_chain(token)`, `get_subject(token)` *(static)* | Read the `act` chain and `sub` of a JWT |
 
@@ -3550,6 +3679,7 @@ LumoAuthAgent(base_url=None, org_id=None, client_id=None, client_secret=None,
 | `poll_user_authorization(auth_req_id)` | Asks once; returns `UserAuthorization` or `UserAuthorizationPending`, raises for a denial or an expired request |
 | `require_user_authorization(authorization_details, *, login_hint=None, id_token_hint=None, binding_message=None, requested_expiry=None, requested_ttl=None, on_pending=None)` | Starts the request and waits; returns `UserAuthorization` only after an approval |
 | `request_transaction_token(subject_token, *, purpose=None, scopes=None, subject_token_type=ACCESS_TOKEN_TYPE)` | A transaction token, requested as the agent; returns `TransactionToken` |
+| `token_for_user(subject_token, *, scope=None, resource=None)` | Exchanges the token of a user of your identity provider for a LumoAuth token with the agent as the actor; returns `UserToken` |
 | `authorize_mcp_tool(server_id, tool)` | Asks whether this agent may run a tool on a registered MCP server; returns `AgentMcpToolDecision` |
 | `list_connections()` | The token vault connections that this agent may use (no secrets) |
 | `get_connection_token(connection_id, *, user_id=None)` | A third-party access token from the token vault; returns `ConnectionToken` |
@@ -3637,7 +3767,8 @@ a query string.
 |---|---|
 | `verify_access_token(token, *, issuer=None, resource, jwks=None, fetch=None, clock_skew=60, require_dpop=False, dpop=None, replay_cache=None, now=None, custom_domain=None, proof_max_age=60)` | Verifies a LumoAuth access token; returns `AccessTokenClaims` or raises `LumoAuthTokenError`. Pass `issuer`, or `custom_domain` for an organization on its own domain |
 | `AccessTokenVerifier(issuer=None, resource=None, *, jwks=None, fetch=None, jwks_uri=None, clock_skew=60, require_dpop=False, replay_cache=None, proof_max_age=60, custom_domain=None)` | A verifier with its own JWKS and replay caches; `verify(token, *, dpop=None)` |
-| `AccessTokenClaims` | `sub`, `iss`, `aud`, `exp`, `nbf`, `jti`, `scopes`, `scope`, `has_scope()`, `has_scopes()`, `missing_scopes()`, `is_agent`, `agent_id`, `capabilities`, `has_capability()`, `act`, `act_chain`, `actor`, `is_delegated`, `cnf`, `dpop_thumbprint`, `is_dpop_bound`, `token_use`, `claims`, `header` |
+| `AccessTokenClaims` | `sub`, `iss`, `aud`, `exp`, `nbf`, `jti`, `scopes`, `scope`, `has_scope()`, `has_scopes()`, `missing_scopes()`, `is_agent`, `agent_id`, `capabilities`, `has_capability()`, `act`, `act_chain`, `actor`, `is_delegated`, `subject_origin`, `is_external_user`, `cnf`, `dpop_thumbprint`, `is_dpop_bound`, `token_use`, `claims`, `header` |
+| `SubjectOrigin` | The claim `subject_origin` of a token for a user of your identity provider: `iss`, `sub` |
 | `DpopRequest(method, url, proof, scheme="DPoP", nonce=None)` | What the incoming request carried, for the DPoP check |
 | `InMemoryReplayCache`, `ReplayCache` | The default `jti` cache, and the protocol (`check_and_add(key, ttl) -> bool`) for your own |
 | `JwksCache(issuer, *, jwks=None, fetch=None, jwks_uri=None, ttl=600)` | Discovery plus JWKS cache. `ttl` is at most 600 seconds. An unknown `kid` causes one more read |

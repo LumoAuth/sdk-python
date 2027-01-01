@@ -1,5 +1,11 @@
 """The Guard for Pydantic AI (``pydantic-ai`` / ``pydantic-ai-slim`` 2.16 or later).
 
+Support level: experimental. The tests of this adapter run only where its
+framework is installed. The CI of the SDK does not install it, and no
+reference application uses this adapter. Its interface can change in a minor
+version of ``lumoauth``. The supported adapter is
+:mod:`lumoauth.guard.adapters.langchain`.
+
 Three ways in, from the smallest to the most complete:
 
 ``wrap(guard, tool)``
